@@ -24,7 +24,7 @@ function replaceModules(replacements) {
 function warehouseFixture(t, items = [], sale = false) {
   const calls = []; const logs = []; const store = require('../src/models/store'); const utils = require('../src/utils/utils');
   t.after(replaceModules([
-    ['../src/utils/network', { getUserState: () => ({ accountId: 'synthetic-footprint', level: 1, gold: 0 }), getWsErrorState: () => null,
+    ['../src/utils/network', { getWs: () => 'synthetic-open-connection', isConnected: () => true, getUserState: () => ({ accountId: 'synthetic-footprint', level: 1, gold: 0 }), getWsErrorState: () => null,
       sendMsgAsync: async (_service, method) => { calls.push(method); assert.equal(method, 'Bag', 'fixture permits no economic game write'); return { body: types.BagReply.encode({ item_bag: { items } }).finish() }; } }],
     ['../src/utils/utils', { ...utils, log: (_tag, message, meta) => logs.push({ message, meta }), logWarn: () => {} }],
     ['../src/models/store', { ...store, isAutomationOn: () => sale }], ['../src/services/warehouse', null],
@@ -87,7 +87,13 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
   const oilTeaPlants = new Set([1020530]);
   const pasturePlants = new Set([1020040]);
   const oilTeaItems = new Set([20530, 40530, 1040529, 1040530]);
-  assert.equal(hash(plants.filter(x => !selectedPlants.has(x.id) && !novemberPlants.has(x.id) && !oilTeaPlants.has(x.id) && !pasturePlants.has(x.id))), '74e6c25a895ffe9d969e1bdf17486181a82c1e9fbca3da295a36bc877d652a9d');
+  // Both winter rows are checked with exact values in future-calendar-seed-items.test.js.
+  const winterPlants = new Set([1026038, 1126038]);
+  // Exact red-sweet-potato crop and item rows are exercised by sweet-potato-trade.test.js.
+  const sweetPotatoPlants = new Set([1020307, 1120307]);
+  const sweetPotatoItems = new Set([20307, 40307, 1040307, 1032, 1033]);
+  assert.equal(hash(plants.filter(x => !selectedPlants.has(x.id) && !novemberPlants.has(x.id) && !oilTeaPlants.has(x.id) && !pasturePlants.has(x.id)
+    && !winterPlants.has(x.id) && !sweetPotatoPlants.has(x.id))), '74e6c25a895ffe9d969e1bdf17486181a82c1e9fbca3da295a36bc877d652a9d');
   // Preserve the original reviewed rows/hash while permitting the separately
   // verified reward additions, this one resolved image-provenance annotation,
   // and the separately verified golden-fruit rows asserted independently below.
@@ -111,8 +117,16 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
   }
   // Verified pasture mapping and feed protection: pasture-seed-repair.test.js.
   // Unknown-seed controls remain covered by bag-seed-safety.test.js.
+  // These additional non-seeds have independent real Bag/Sell/icon coverage in
+  // ranch-inventory-items.test.js; keep the original historical-row hash intact.
+  const ranchInventoryItems = new Set([1007, 1008, 1102, 3003, 1075006]);
+  assert.equal(items.filter(row => row.id === 1008).length, 1);
+  // Exact calendar seed and winter fruit rows and images: future-calendar-seed-items.test.js.
+  const futureCalendarSeeds = new Set([26038, 26084]);
+  const winterFruits = new Set([46038, 1046038]);
   const originalItems = items.filter(x => ![22254, 42254, 20040, 7001].includes(x.id) && !selectedFruits.has(x.id) && !rewardAdditions.has(x.id)
-    && !goldenFruitAdditions.has(x.id) && !decorationAdditions.has(x.id) && !novemberItems.has(x.id) && !collectionAdditions.has(x.id) && !seedGiftPacks.has(x.id) && !oilTeaItems.has(x.id))
+    && !goldenFruitAdditions.has(x.id) && !decorationAdditions.has(x.id) && !novemberItems.has(x.id) && !collectionAdditions.has(x.id) && !seedGiftPacks.has(x.id) && !oilTeaItems.has(x.id) && !ranchInventoryItems.has(x.id)
+    && !futureCalendarSeeds.has(x.id) && !winterFruits.has(x.id) && !sweetPotatoItems.has(x.id))
     .map(x => x.id !== 210048 ? x : { ...x, evidence: x.evidence.replace(
       '专属图按固定客户端提取快照核验，精确来源见seed_images_named/event-seed-sources.json',
       '专属图标暂缺官方资源证据，保留通用回退，不以其他道具图顶替',
@@ -186,7 +200,7 @@ test('actual automatic sale selects ordinary maple fruit and excludes its seed a
   const calls = []; const sold = []; const store = require('../src/models/store');
   const utils = require('../src/utils/utils');
   t.after(replaceModules([
-    ['../src/utils/network', { getUserState: () => ({ accountId: 'synthetic-maple', level: 100, gold: 0 }), getWsErrorState: () => null,
+    ['../src/utils/network', { getWs: () => 'synthetic-open-connection', isConnected: () => true, getUserState: () => ({ accountId: 'synthetic-maple', level: 100, gold: 0 }), getWsErrorState: () => null,
       sendMsgAsync: async (_service, method, body) => {
         calls.push(method);
         if (method === 'Bag') return { body: types.BagReply.encode({ item_bag: { items } }).finish() };

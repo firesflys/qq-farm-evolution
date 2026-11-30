@@ -128,7 +128,7 @@ test('204011 金露云酪 keeps its direct coin price 1001:1000000 and stays out
 });
 
 function fixture(t, bagError, additionalBagItems = []) {
-  const paths = ['../src/utils/network', '../src/services/warehouse', '../src/services/activity', '../src/services/milk-tea-activity']
+  const paths = ['../src/utils/network', '../src/services/warehouse', '../src/services/activity', '../src/services/milk-tea-activity', './fixtures/retired-milk-tea-activity']
     .map(name => require.resolve(name));
   const saved = paths.map(file => [file, require.cache[file]]);
   const calls = [];
@@ -155,7 +155,7 @@ function fixture(t, bagError, additionalBagItems = []) {
       assert.equal(method, 'GetGroup', 'the fixture rejects all economic writes and unexpected reads');
       return { body: snapshot };
     },
-    getWs: () => connection, getUserState: () => ({ level: 1, gold: 0 }), networkEvents: new EventEmitter(),
+    getWs: () => connection, isConnected: () => true, getUserState: () => ({ level: 1, gold: 0 }), networkEvents: new EventEmitter(),
   } };
   for (const file of paths.slice(1)) delete require.cache[file];
   t.after(() => {
@@ -164,7 +164,7 @@ function fixture(t, bagError, additionalBagItems = []) {
       else delete require.cache[file];
     }
   });
-  return { calls, connection, warehouse: require('../src/services/warehouse'), activity: require('../src/services/activity') };
+  return { calls, connection, warehouse: require('../src/services/warehouse'), activity: require('./fixtures/retired-milk-tea-activity') };
 }
 
 test('real BagReply and panel cache deliver all reward images; reward metadata grants no automatic selling', async t => {
