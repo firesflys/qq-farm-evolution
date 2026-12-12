@@ -8,6 +8,13 @@ const files = [__filename, ...['EventPlants.json', 'EventItems.json', 'seed_imag
 const fingerprint = () => files.map(file => ({ mode: fs.statSync(file).mode & 0o777, sha256: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') }));
 const before = fingerprint(); const config = require('../src/config/gameConfig');
 const { loadProto, types } = require('../src/utils/proto');
+const displayItems = new Map([
+  [6011, '小兔子'], [1009, '纪行之证'], [1010, '卡牌碎片·川蜀'], [1103, '探险经验'],
+  [8010011, '宠物香肠'], [8010014, '麻婆豆腐'], [8010021, '红薯干'], [8010024, '钵钵鸡'],
+  [8010031, '大鸡腿'], [8010034, '张飞牛肉'], [8010041, '奶酪'], [8010044, '担担面'],
+  [8010051, '肉干'], [8010054, '回锅肉'], [70110000, '绣花'], [70110001, '茶杯'],
+  [70110003, '小铜锅'], [70110004, '麻将'], [70110008, '火把'],
+]);
 const cases = [
   [20525, 1020525, 40525, '森野甜莓'], [20526, 1020526, 40526, '森野白桃'],
   [20527, 1020527, 40527, '森野甜橙'], [20528, 1020528, 40528, '森野红柚'],
@@ -72,6 +79,28 @@ test('Cornus bag now has a verified single plot and its ordinary fruit retains a
   assert.deepEqual(f.calls, ['Bag']);
 });
 
+test('travel display names grant no planting, use or sale rights and coupons are not planting experience', async t => {
+  const rows = [...displayItems.keys(), 1101, 1002].map((id, i) => ({ id, count: i + 1, uid: 8100 + i }));
+  const f = warehouseFixture(t, rows, true);
+  const bag = await f.warehouse.getBagDetail();
+  for (const [id, name] of displayItems) {
+    const entry = bag.items.find(item => item.id === id);
+    assert.equal(entry.name, name);
+    assert.equal(entry.itemType, 0);
+    assert.equal(entry.sellable, false);
+    assert.equal(entry.usable, false);
+    assert.equal(config.isSeedItem(id), false);
+    assert.equal(config.getPlantBySeedId(id), undefined);
+    assert.equal(bag.seedRecognition.issues.some(issue => issue.itemId === id), false);
+  }
+  assert.equal(bag.items.find(item => item.id === 1002).name, '点券');
+  assert.equal(bag.items.find(item => item.id === 1101).category, 'exp');
+  assert.equal((await f.warehouse.getCurrentTotalsFromBag()).exp, rows.length - 1);
+  assert.deepEqual(f.warehouse.getBagSeedsFromItems(rows), []);
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.calls, ['Bag', 'Bag', 'Bag']);
+});
+
 test('unrelated entries and rare/golden meanings are preserved; reviewed defaults are explicit', () => {
   const plants = JSON.parse(fs.readFileSync(path.join(base, 'EventPlants.json'))); const items = JSON.parse(fs.readFileSync(path.join(base, 'EventItems.json')));
   const hash = x => crypto.createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -88,7 +117,7 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
   const pasturePlants = new Set([1020040]);
   const oilTeaItems = new Set([20530, 40530, 1040529, 1040530]);
   // Both winter rows are checked with exact values in future-calendar-seed-items.test.js.
-  const winterPlants = new Set([1026038, 1126038]);
+  const winterPlants = new Set([1026038, 1126038, 1026084, 1126084]);
   // Exact red-sweet-potato crop and item rows are exercised by sweet-potato-trade.test.js.
   const sweetPotatoPlants = new Set([1020307, 1120307]);
   const sweetPotatoItems = new Set([20307, 40307, 1040307, 1032, 1033]);
@@ -123,8 +152,10 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
   assert.equal(items.filter(row => row.id === 1008).length, 1);
   // Exact calendar seed and winter fruit rows and images: future-calendar-seed-items.test.js.
   const futureCalendarSeeds = new Set([26038, 26084]);
-  const winterFruits = new Set([46038, 1046038]);
-  const originalItems = items.filter(x => ![22254, 42254, 20040, 7001].includes(x.id) && !selectedFruits.has(x.id) && !rewardAdditions.has(x.id)
+  const winterFruits = new Set([46038, 1046038, 46084, 1046084]);
+  for (const [id, name] of displayItems)
+    assert.deepEqual(items.filter(row => row.id === id), [{ id, name, auto_sell: false }]);
+  const originalItems = items.filter(x => !displayItems.has(x.id) && ![22254, 42254, 20040, 7001].includes(x.id) && !selectedFruits.has(x.id) && !rewardAdditions.has(x.id)
     && !goldenFruitAdditions.has(x.id) && !decorationAdditions.has(x.id) && !novemberItems.has(x.id) && !collectionAdditions.has(x.id) && !seedGiftPacks.has(x.id) && !oilTeaItems.has(x.id) && !ranchInventoryItems.has(x.id)
     && !futureCalendarSeeds.has(x.id) && !winterFruits.has(x.id) && !sweetPotatoItems.has(x.id))
     .map(x => x.id !== 210048 ? x : { ...x, evidence: x.evidence.replace(
@@ -170,7 +201,7 @@ test('real planting selects one plot for the confirmed seed and leaves truly unk
         return { body: types.PlantReply.encode({ land: [{ id: 1, land_size: 1 }] }).finish() }; } }],
     ['../src/services/farm-api', { getShopInfo: async () => { throw new Error('unexpected_shop'); }, buyGoods: async () => { throw new Error('unexpected_buy'); }, getSeedShopId: () => 1, removePlant: async () => ({}) }],
     ['../src/services/farm-fertilizer', { runFertilizerByConfig: async () => ({}) }], ['../src/services/analytics', { getPlantRankings: () => [] }],
-    ['../src/models/store', { getPlantingStrategy: () => 'bag_priority', getPreferredSeed: () => 0, getBagSeedPriority: () => [], getBagSeedFallbackStrategy: () => 'level', getPrioritize2x2Crops: () => true, getPlantOrderRandom: () => false, getPlantDelaySeconds: () => 0 }],
+    ['../src/models/store', { getPlantingStrategy: () => 'bag_priority', getPreferredSeed: () => 0, getBagSeedSkip: () => [], getBagSeedPriority: () => [], getBagSeedFallbackStrategy: () => 'level', getPrioritize2x2Crops: () => true, getPlantOrderRandom: () => false, getPlantDelaySeconds: () => 0 }],
     ['../src/utils/behavior', { shuffleInPlace: () => {}, pauseSeconds: async () => {} }],
   ]);
   try {

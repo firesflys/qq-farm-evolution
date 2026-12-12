@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { SellFruitScope } from '@/stores/setting'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import api from '@/api'
 import ConfirmModal from '@/components/ConfirmModal.vue'
@@ -59,6 +60,8 @@ function createStrategySettings() {
     preferredSeedId: 0,
     prioritize2x2Crops: false,
     bagSeedPriority: [] as number[],
+    bagSeedSkip: [] as number[],
+    shopWhenBagSeedsSkipped: true,
     bagSeedFallbackStrategy: 'level',
     stealDelaySeconds: 1,
     plantOrderRandom: true,
@@ -76,7 +79,8 @@ function createAutomationSettings() {
       harvest: false,
       plant: false,
       task: false,
-  dog_auto_feed: false,
+      dog_auto_feed: false,
+      dog_auto_supply: false,
       milk_tea_auto_rewards: false,
       milk_tea_auto_seeds: false,
       milk_tea_auto_work: false,
@@ -96,6 +100,7 @@ function createAutomationSettings() {
         ticketDailyLimit: '0',
       },
       sell: false,
+      sell_fruit_scope: 'normal' as SellFruitScope,
       friend: false,
       farm_push: false,
       land_upgrade: false,
@@ -119,7 +124,7 @@ function createAutomationSettings() {
       fertilizer_smart_seconds: 300,
     },
     autoAcceptFriendMinLevel: 0,
-    kickoutRelogin: { delayMinutes: 0, validUntil: '' },
+    kickoutRelogin: { delayMinutes: 0, validUntil: '', maxAttempts: 0 },
     fertilizerBuyOrganicCount: 1,
     fertilizerBuyOrganicThresholdHours: 10,
     fertilizerBuyNormalCount: 1,
@@ -143,12 +148,18 @@ function applyPlan(data: any) {
     intervals: { ...createStrategySettings().intervals, ...(config.intervals || {}) },
     friendQuietHours: { ...createStrategySettings().friendQuietHours, ...(config.friendQuietHours || {}) },
     bagSeedPriority: Array.isArray(config.bagSeedPriority) ? [...config.bagSeedPriority] : [],
+    bagSeedSkip: Array.isArray(config.bagSeedSkip) ? [...config.bagSeedSkip] : [],
   }
   const automationDefaults = createAutomationSettings()
+  const sellFruitScope = config.automation?.sell_fruit_scope
   automationSettings.value = {
     ...automationDefaults,
     ...config,
-    automation: { ...automationDefaults.automation, ...(config.automation || {}) },
+    automation: {
+      ...automationDefaults.automation,
+      ...(config.automation || {}),
+      sell_fruit_scope: sellFruitScope === 'golden' || sellFruitScope === 'both' ? sellFruitScope : 'normal',
+    },
     kickoutRelogin: { ...automationDefaults.kickoutRelogin, ...kickoutRelogin },
   }
   autoCodeRefresh.value = {

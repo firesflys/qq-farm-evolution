@@ -19,6 +19,12 @@ export interface MilkTeaHirePolicy {
   ticketReserve: string
 }
 
+export type SellFruitScope = 'normal' | 'golden' | 'both'
+
+export function normalizeSellFruitScope(value: unknown): SellFruitScope {
+  return value === 'golden' || value === 'both' ? value : 'normal'
+}
+
 export interface AutomationConfig {
   farm?: boolean
   harvest?: boolean
@@ -27,6 +33,7 @@ export interface AutomationConfig {
   land_upgrade?: boolean
   friend?: boolean
   dog_auto_feed?: boolean
+  dog_auto_supply?: boolean
   task?: boolean
   milk_tea_auto_rewards?: boolean
   milk_tea_auto_seeds?: boolean
@@ -40,6 +47,7 @@ export interface AutomationConfig {
   milk_tea_work_interaction_type?: number
   milk_tea_seed_policy?: MilkTeaSeedPolicy
   sell?: boolean
+  sell_fruit_scope?: SellFruitScope
   fertilizer_gift?: boolean
   fertilizer_buy_organic?: boolean
   fertilizer_buy_normal?: boolean
@@ -71,6 +79,7 @@ export interface IntervalsConfig {
   helpMax?: number
   stealMin?: number
   stealMax?: number
+  stealRediscoveryMinutes?: number | null
 }
 
 export interface FriendQuietHoursConfig {
@@ -88,6 +97,7 @@ export interface FriendQuietHoursConfig {
 export interface KickoutReloginConfig {
   delayMinutes?: number
   validUntil?: string
+  maxAttempts?: number
 }
 
 export interface OfflineConfig {
@@ -130,6 +140,8 @@ export interface SettingsState {
   prioritize2x2Crops: boolean
   bagSeedPriority: number[]
   bagSeedKnownIds: number[]
+  bagSeedSkip: number[]
+  shopWhenBagSeedsSkipped: boolean
   bagSeedFallbackStrategy: string
   autoAcceptFriendMinLevel: number
   intervals: IntervalsConfig
@@ -181,6 +193,7 @@ function createDefaultKickoutRelogin(): KickoutReloginConfig {
   return {
     delayMinutes: 0,
     validUntil: '',
+    maxAttempts: 0,
   }
 }
 
@@ -198,6 +211,8 @@ export const useSettingStore = defineStore('setting', () => {
     prioritize2x2Crops: false,
     bagSeedPriority: [],
     bagSeedKnownIds: [],
+    bagSeedSkip: [],
+    shopWhenBagSeedsSkipped: true,
     bagSeedFallbackStrategy: 'level',
     autoAcceptFriendMinLevel: 0,
     intervals: {},
@@ -235,6 +250,8 @@ export const useSettingStore = defineStore('setting', () => {
       prioritize2x2Crops: false,
       bagSeedPriority: [],
       bagSeedKnownIds: [],
+      bagSeedSkip: [],
+      shopWhenBagSeedsSkipped: true,
       bagSeedFallbackStrategy: 'level',
       autoAcceptFriendMinLevel: 0,
       intervals: {},
@@ -314,6 +331,8 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.goldenBugRoundLimit = d.goldenBugRoundLimit ?? 24
         settings.value.bagSeedPriority = d.bagSeedPriority ?? []
         settings.value.bagSeedKnownIds = d.bagSeedKnownIds ?? []
+        settings.value.bagSeedSkip = d.bagSeedSkip ?? []
+        settings.value.shopWhenBagSeedsSkipped = d.shopWhenBagSeedsSkipped ?? true
         settings.value.bagSeedFallbackStrategy = d.bagSeedFallbackStrategy ?? 'level'
       }
     }
@@ -347,9 +366,11 @@ export const useSettingStore = defineStore('setting', () => {
         plantingStrategy: settingsSnapshot.plantingStrategy,
         preferredSeedId: settingsSnapshot.preferredSeedId,
         prioritize2x2Crops: settingsSnapshot.prioritize2x2Crops === true,
-        bagSeedPriority: settingsSnapshot.bagSeedPriority ?? [],
-        bagSeedKnownIds: settingsSnapshot.bagSeedKnownIds ?? [],
-        bagSeedFallbackStrategy: settingsSnapshot.bagSeedFallbackStrategy ?? 'level',
+        bagSeedPriority: settingsSnapshot.bagSeedPriority,
+        bagSeedKnownIds: settingsSnapshot.bagSeedKnownIds,
+        bagSeedSkip: settingsSnapshot.bagSeedSkip,
+        shopWhenBagSeedsSkipped: settingsSnapshot.shopWhenBagSeedsSkipped,
+        bagSeedFallbackStrategy: settingsSnapshot.bagSeedFallbackStrategy,
         autoAcceptFriendMinLevel: settingsSnapshot.autoAcceptFriendMinLevel ?? 0,
         autoCodeRefresh: settingsSnapshot.autoCodeRefresh,
         requestPolicy: settingsSnapshot.requestPolicy,
@@ -368,7 +389,10 @@ export const useSettingStore = defineStore('setting', () => {
         goldenBugRoundLimit: settingsSnapshot.goldenBugRoundLimit ?? 24,
       }
 
-      const settingsResult = await api.post('/api/settings/save', settingsPayload, accountRequest)
+      // Each settings tab owns its fields. An older automation draft must not overwrite
+      // a planting policy saved in another tab or by the default plan.
+      const patch = Object.fromEntries(Object.entries(settingsPayload).filter(([key]) => settingsSnapshot[key] !== undefined))
+      const settingsResult = await api.post('/api/settings/save', patch, accountRequest)
 
       if (settingsResult.data?.ok !== true)
         return { ok: false, error: settingsResult.data?.error || '设置保存失败' }
@@ -379,6 +403,15 @@ export const useSettingStore = defineStore('setting', () => {
         const automationPayload = Object.fromEntries(
           Object.entries(automationSnapshot).filter(([key]) => !key.startsWith('milk_tea_')),
         )
+        if (automationPayload.sell !== undefined && automationPayload.sell_fruit_scope !== undefined) {
+          const { sell, sell_fruit_scope: scope } = automationPayload
+          delete automationPayload.sell
+          delete automationPayload.sell_fruit_scope
+          automationPayload.sell_fruit_control = {
+            sell: sell === true,
+            sell_fruit_scope: normalizeSellFruitScope(scope),
+          }
+        }
         const automationResult = await api.post('/api/automation', automationPayload, accountRequest)
         if (automationResult.data?.ok !== true)
           return { ok: false, error: automationResult.data?.error || '自动控制保存失败' }

@@ -3,10 +3,19 @@ const process = require('node:process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { configuredClientVersion } = require('../runtime/client-runtime-version');
 const { getDataFile, ensureDataDir } = require('../config/runtime-paths');
 const { readTextFile, readJsonFile, writeJsonFileAtomic } = require('../services/json-db');
 const milkTeaPolicy = require('../services/milk-tea-auto-policy');
 const { parsePauseUntilMs, normalizePauseUntil, getDailyQuietRemainMs } = require('../utils/pause-until');
+const {
+    canLinkHarvestAccounts,
+    createHarvestLink,
+    getHarvestLinkSnapshot,
+    harvestIdentityChanged,
+    normalizeHarvestLinks,
+    stripHarvestLinkFields,
+} = require('./harvest-links');
 
 // ==================== 文件路径 ====================
 
@@ -265,6 +274,7 @@ const DEFAULT_AUTOMATION = {
     friend_golden_bug: false,
     task: true,
     dog_auto_feed: false,
+    dog_auto_supply: false,
     milk_tea_auto_rewards: false,
     // 奶茶自主动作（购种/班次工作/升级/制作/雇佣/开店/喇叭）独立开关，默认全关；
     // 策略见 milk_tea_seed_policy / milk_tea_hire_policy
@@ -286,6 +296,7 @@ const DEFAULT_AUTOMATION = {
     mystery_shop_allow_coupon: false,
     mystery_shop_allow_gold_bean: false,
     sell: false,
+    sell_fruit_scope: 'normal',
     fertilizer: 'smart_normal',
     fertilizer_multi_season: true,
     fertilizer_land_types: [...DEFAULT_FERTILIZER_LAND_TYPES],
@@ -302,7 +313,8 @@ const DEFAULT_INTERVALS = {
     helpMin: 30,
     helpMax: 35,
     stealMin: 25,
-    stealMax: 30
+    stealMax: 30,
+    stealRediscoveryMinutes: null
 };
 
 /** 默认静默时段 */
@@ -330,10 +342,11 @@ function parsePauseUntil(raw) {
     return d.getTime() > Date.now() ? d : null;
 }
 
-/** 被顶号后自定义重登延迟；delayMinutes=0 表示按默认递增退避 */
+/** 被顶号后自定义重登延迟；delayMinutes=0 表示按默认递增退避；maxAttempts=0 表示用默认每日上限 */
 const DEFAULT_KICKOUT_RELOGIN = {
     delayMinutes: 0,
-    validUntil: ''
+    validUntil: '',
+    maxAttempts: 0
 };
 
 function normalizeMaxSleepMinutes(raw, fallback = 120) {
@@ -385,9 +398,11 @@ function normalizeKickoutRelogin(input, prev = DEFAULT_KICKOUT_RELOGIN) {
     const src = input && typeof input === 'object' ? input : {};
     const base = prev && typeof prev === 'object' ? prev : DEFAULT_KICKOUT_RELOGIN;
     const delay = Number.parseInt(String(src.delayMinutes !== undefined ? src.delayMinutes : base.delayMinutes), 10);
+    const attempts = Number.parseInt(String(src.maxAttempts !== undefined ? src.maxAttempts : base.maxAttempts), 10);
     return {
         delayMinutes: Number.isFinite(delay) ? Math.max(0, Math.min(4320, delay)) : 0,
-        validUntil: String(src.validUntil !== undefined ? src.validUntil : (base.validUntil || '')).trim()
+        validUntil: String(src.validUntil !== undefined ? src.validUntil : (base.validUntil || '')).trim(),
+        maxAttempts: Number.isFinite(attempts) ? Math.max(0, Math.min(50, attempts)) : 0
     };
 }
 
@@ -425,6 +440,8 @@ const DEFAULT_ACCOUNT_CONFIG = {
     fertilizerBuyCheckIntervalMinutes: 60,
     bagSeedPriority: [],
     bagSeedKnownIds: [],
+    bagSeedSkip: [],
+    shopWhenBagSeedsSkipped: true,
     bagSeedFallbackStrategy: 'level',
     autoAcceptFriendMinLevel: 0,
     goldenBugKeepCount: 0,
@@ -558,6 +575,19 @@ function normalizeTimeString(raw, fallback) {
     return `${String(hour).padStart(2, '0')  }:${  String(minute).padStart(2, '0')}`;
 }
 
+function mergeIntervals(current, patch = {}) {
+    const values = { ...current };
+    for (const [key, val] of Object.entries(patch)) {
+        if (!Object.hasOwn(DEFAULT_INTERVALS, key)) continue;
+        if (key === 'stealRediscoveryMinutes') {
+            values[key] = require('../utils/behavior').normalizeRediscoveryMinutes(val);
+        } else {
+            values[key] = Math.max(1, Number.parseInt(val, 10) || values[key] || 1);
+        }
+    }
+    return normalizeIntervals(values);
+}
+
 function normalizeIntervals(raw) {
     const input = raw && typeof raw === 'object' ? raw : {};
     const toInt = (val, def) => Math.max(1, Number.parseInt(val, 10) || def);
@@ -610,17 +640,25 @@ function cloneWatchlistResetMeta(meta) {
 
 // ==================== 配置克隆/合并 ====================
 
+function normalizeSellFruitScope(value) {
+    return value === 'golden' || value === 'both' ? value : 'normal';
+}
+
 function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
     const srcAuto = config && config.automation && typeof config.automation === 'object'
         ? config.automation : {};
     const auto = { ...DEFAULT_ACCOUNT_CONFIG.automation };
 
     for (const key of Object.keys(auto)) {
+        if (key === 'sell_fruit_scope') {
+            auto[key] = normalizeSellFruitScope(srcAuto[key]);
+            continue;
+        }
         if (key === 'fertilizer_land_types') {
             auto[key] = normalizeFertilizerLandTypes(srcAuto[key], DEFAULT_FERTILIZER_LAND_TYPES);
             continue;
         }
-        if (['dog_auto_feed', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
+        if (['dog_auto_feed', 'dog_auto_supply', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
             auto[key] = srcAuto[key] === true;
             continue;
         }
@@ -670,7 +708,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         preferredSeedId: Math.max(0, Number.parseInt(config.preferredSeedId, 10) || 0),
         prioritize2x2Crops: config.prioritize2x2Crops === true,
         plantBlacklist: plantBlacklist.map(Number).filter(n => Number.isFinite(n) && n > 0),
-        stealDelaySeconds: Math.max(0, Math.min(60, Number(config.stealDelaySeconds) || 1)),
+        stealDelaySeconds: normalizeStealDelay(config.stealDelaySeconds),
         plantOrderRandom: !!config.plantOrderRandom,
         plantDelaySeconds: Math.max(0, Math.min(60, Number(config.plantDelaySeconds) || 2)),
         fertilizerBuyOrganicCount: Math.max(0, Math.min(999, Number(config.fertilizerBuyOrganicCount) || 1)),
@@ -683,6 +721,8 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         goldenBugRoundLimit: Math.max(1, Math.min(100, Number(config.goldenBugRoundLimit) || 24)),
         bagSeedPriority: normalizeBagSeedPriority(config.bagSeedPriority),
         bagSeedKnownIds: normalizeBagSeedPriority(config.bagSeedKnownIds),
+        bagSeedSkip: normalizeBagSeedPriority(config.bagSeedSkip),
+        shopWhenBagSeedsSkipped: config.shopWhenBagSeedsSkipped === undefined || config.shopWhenBagSeedsSkipped === true,
         bagSeedFallbackStrategy: normalizeBagSeedFallbackStrategy(config.bagSeedFallbackStrategy)
     };
 }
@@ -753,7 +793,7 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
         for (const [key, value] of Object.entries(input.automation)) {
             if (!ALLOWED_AUTOMATION_KEYS.has(key)) continue;
 
-            if (['dog_auto_feed', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
+            if (['dog_auto_feed', 'dog_auto_supply', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
                 cfg.automation[key] = value === true;
             } else if (key === 'milk_tea_seed_policy') {
                 cfg.automation[key] = milkTeaPolicy.normalizeSeedPolicy(value, cfg.automation[key]);
@@ -761,6 +801,8 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
                 cfg.automation[key] = milkTeaPolicy.normalizeHirePolicy(value, cfg.automation[key]);
             } else if (key === 'milk_tea_work_interaction_type') {
                 cfg.automation[key] = milkTeaPolicy.normalizeWorkInteractionType(value, cfg.automation[key]);
+            } else if (key === 'sell_fruit_scope') {
+                cfg.automation[key] = normalizeSellFruitScope(value);
             } else if (key === 'fertilizer') {
                 const allowed = ['both', 'normal', 'organic', 'smart', 'smart_only', 'smart_normal', 'final_normal', 'final_organic', 'none'];
                 cfg.automation[key] = allowed.includes(value) ? value : cfg.automation[key];
@@ -798,15 +840,7 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
         ? String(input.friendBadRetryDate) : '';
 
     // 间隔配置
-    if (input.intervals && typeof input.intervals === 'object') {
-        for (const [key, val] of Object.entries(input.intervals)) {
-            if (cfg.intervals[key] === undefined) continue;
-            cfg.intervals[key] = Math.max(1, Number.parseInt(val, 10) || cfg.intervals[key] || 1);
-        }
-        cfg.intervals = normalizeIntervals(cfg.intervals);
-    } else {
-        cfg.intervals = normalizeIntervals(cfg.intervals);
-    }
+    cfg.intervals = mergeIntervals(cfg.intervals, input.intervals || {});
 
     // 静默时段
     if (input.friendQuietHours && typeof input.friendQuietHours === 'object') {
@@ -854,7 +888,7 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
 
     // 偷菜延迟
     if (input.stealDelaySeconds !== undefined && input.stealDelaySeconds !== null) {
-        cfg.stealDelaySeconds = Math.max(0, Math.min(60, Number.parseInt(input.stealDelaySeconds, 10) || 1));
+        cfg.stealDelaySeconds = normalizeStealDelay(input.stealDelaySeconds);
     }
 
     // 种植顺序随机
@@ -902,6 +936,10 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
     if (input.bagSeedKnownIds !== undefined && input.bagSeedKnownIds !== null) {
         cfg.bagSeedKnownIds = normalizeBagSeedPriority(input.bagSeedKnownIds);
     }
+    if (input.shopWhenBagSeedsSkipped !== undefined) cfg.shopWhenBagSeedsSkipped = input.shopWhenBagSeedsSkipped === true;
+    if (input.bagSeedSkip !== undefined && input.bagSeedSkip !== null) {
+        cfg.bagSeedSkip = normalizeBagSeedPriority(input.bagSeedSkip);
+    }
 
     // 背包种子回退策略
     if (input.bagSeedFallbackStrategy !== undefined && input.bagSeedFallbackStrategy !== null) {
@@ -927,7 +965,7 @@ function pickDefaultPlanConfig(raw) {
         intervals: { ...cfg.intervals },
         friendQuietHours: { ...cfg.friendQuietHours },
         ...(relogin && typeof relogin === 'object' && !Array.isArray(relogin)
-            && (Object.hasOwn(relogin, 'delayMinutes') || Object.hasOwn(relogin, 'validUntil'))
+            && (Object.hasOwn(relogin, 'delayMinutes') || Object.hasOwn(relogin, 'validUntil') || Object.hasOwn(relogin, 'maxAttempts'))
             ? { kickoutRelogin: { ...cfg.kickoutRelogin } }
             : {}),
         stealDelaySeconds: cfg.stealDelaySeconds,
@@ -942,6 +980,8 @@ function pickDefaultPlanConfig(raw) {
         goldenBugRoundLimit: cfg.goldenBugRoundLimit,
         autoAcceptFriendMinLevel: cfg.autoAcceptFriendMinLevel,
         bagSeedPriority: [...cfg.bagSeedPriority],
+        bagSeedSkip: [...cfg.bagSeedSkip],
+        shopWhenBagSeedsSkipped: cfg.shopWhenBagSeedsSkipped === true,
         bagSeedFallbackStrategy: cfg.bagSeedFallbackStrategy
     };
 }
@@ -1084,7 +1124,7 @@ function loadGlobalConfig() {
         if (data.systemConfig && typeof data.systemConfig === 'object') {
             globalConfig.systemConfig = {
                 serverUrl: String(data.systemConfig.serverUrl || '').trim(),
-                clientVersion: String(data.systemConfig.clientVersion || '').trim(),
+                clientVersion: configuredClientVersion(data.systemConfig.platform || 'qq', data.systemConfig),
                 platform: String(data.systemConfig.platform || 'qq').trim(),
                 os: String(data.systemConfig.os || 'iOS').trim()
             };
@@ -1278,6 +1318,10 @@ loadGlobalConfig();
 
 // ==================== 便捷访问器 ====================
 
+function getSellFruitScope(accountId) {
+    return normalizeSellFruitScope(getAccountConfigSnapshot(accountId).automation.sell_fruit_scope);
+}
+
 function getAutomation(accountId) {
     const auto = { ...getAccountConfigSnapshot(accountId).automation };
     auto.fertilizer_land_types = normalizeFertilizerLandTypes(auto.fertilizer_land_types);
@@ -1309,7 +1353,7 @@ function getConfigSnapshot(accountId) {
         watchlistResetMeta: cloneWatchlistResetMeta(cfg.watchlistResetMeta),
         autoBadFriendGids: [...cfg.autoBadFriendGids || []],
         plantBlacklist: [...cfg.plantBlacklist || []],
-        stealDelaySeconds: Math.max(0, Math.min(60, Number(cfg.stealDelaySeconds) || 1)),
+        stealDelaySeconds: normalizeStealDelay(cfg.stealDelaySeconds),
         plantOrderRandom: !!cfg.plantOrderRandom,
         plantDelaySeconds: Math.max(0, Math.min(60, Number(cfg.plantDelaySeconds) || 2)),
         fertilizerBuyOrganicCount: Math.max(0, Math.min(999, Number(cfg.fertilizerBuyOrganicCount) || 1)),
@@ -1319,7 +1363,11 @@ function getConfigSnapshot(accountId) {
         fertilizerBuyCheckIntervalMinutes: Math.max(1, Math.min(1440, Number(cfg.fertilizerBuyCheckIntervalMinutes) || 60)),
         goldenBugKeepCount: Math.max(0, Math.min(9999, Number(cfg.goldenBugKeepCount) || 0)),
         goldenBugRoundLimit: Math.max(1, Math.min(100, Number(cfg.goldenBugRoundLimit) || 24)),
+        bagSeedPriority: [...cfg.bagSeedPriority],
+        bagSeedFallbackStrategy: cfg.bagSeedFallbackStrategy,
         bagSeedKnownIds: [...cfg.bagSeedKnownIds || []],
+        bagSeedSkip: [...cfg.bagSeedSkip || []],
+        shopWhenBagSeedsSkipped: cfg.shopWhenBagSeedsSkipped === true,
         ui
     };
 }
@@ -1334,7 +1382,7 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
     if (patch.automation && typeof patch.automation === 'object') {
         for (const [key, value] of Object.entries(patch.automation)) {
             if (cfg.automation[key] === undefined) continue;
-            if (['dog_auto_feed', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
+            if (['dog_auto_feed', 'dog_auto_supply', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
                 cfg.automation[key] = value === true;
             } else if (key === 'milk_tea_seed_policy') {
                 cfg.automation[key] = milkTeaPolicy.normalizeSeedPolicy(value, cfg.automation[key]);
@@ -1342,6 +1390,8 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
                 cfg.automation[key] = milkTeaPolicy.normalizeHirePolicy(value, cfg.automation[key]);
             } else if (key === 'milk_tea_work_interaction_type') {
                 cfg.automation[key] = milkTeaPolicy.normalizeWorkInteractionType(value, cfg.automation[key]);
+            } else if (key === 'sell_fruit_scope') {
+                cfg.automation[key] = normalizeSellFruitScope(value);
             } else if (key === 'fertilizer') {
                 const allowed = ['both', 'normal', 'organic', 'smart', 'smart_only', 'smart_normal', 'final_normal', 'final_organic', 'none'];
                 cfg.automation[key] = allowed.includes(value) ? value : cfg.automation[key];
@@ -1376,11 +1426,7 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
         cfg.friendBadRetryDate = /^\d{4}-\d{2}-\d{2}$/.test(retryDate) ? retryDate : '';
     }
     if (patch.intervals && typeof patch.intervals === 'object') {
-        for (const [key, val] of Object.entries(patch.intervals)) {
-            if (cfg.intervals[key] === undefined) continue;
-            cfg.intervals[key] = Math.max(1, Number.parseInt(val, 10) || cfg.intervals[key] || 1);
-        }
-        cfg.intervals = normalizeIntervals(cfg.intervals);
+        cfg.intervals = mergeIntervals(cfg.intervals, patch.intervals);
     }
     if (patch.friendQuietHours && typeof patch.friendQuietHours === 'object') {
         cfg.friendQuietHours = normalizeFriendQuietHours(patch.friendQuietHours, cfg.friendQuietHours);
@@ -1408,7 +1454,7 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
         cfg.plantBlacklist = patch.plantBlacklist.map(Number).filter(n => Number.isFinite(n) && n > 0);
     }
     if (patch.stealDelaySeconds !== undefined && patch.stealDelaySeconds !== null) {
-        cfg.stealDelaySeconds = Math.max(0, Math.min(60, Number(patch.stealDelaySeconds) || 1));
+        cfg.stealDelaySeconds = normalizeStealDelay(patch.stealDelaySeconds);
     }
     if (patch.plantOrderRandom !== undefined && patch.plantOrderRandom !== null) {
         cfg.plantOrderRandom = !!patch.plantOrderRandom;
@@ -1446,6 +1492,10 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
     if (patch.bagSeedKnownIds !== undefined && patch.bagSeedKnownIds !== null) {
         cfg.bagSeedKnownIds = normalizeBagSeedPriority(patch.bagSeedKnownIds);
     }
+    if (typeof patch.shopWhenBagSeedsSkipped === 'boolean') cfg.shopWhenBagSeedsSkipped = patch.shopWhenBagSeedsSkipped;
+    if (patch.bagSeedSkip !== undefined && patch.bagSeedSkip !== null) {
+        cfg.bagSeedSkip = normalizeBagSeedPriority(patch.bagSeedSkip);
+    }
     if (patch.bagSeedFallbackStrategy !== undefined && patch.bagSeedFallbackStrategy !== null) {
         cfg.bagSeedFallbackStrategy = normalizeBagSeedFallbackStrategy(patch.bagSeedFallbackStrategy);
     }
@@ -1462,6 +1512,17 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
 }
 
 function setAutomation(key, value, accountId) {
+    // Publish the sale switch and scope together so no worker sees a newly
+    // enabled switch paired with the previously saved sale scope.
+    if (key === 'sell_fruit_control' || key === 'sell_fruit_scope') {
+        const automation = key === 'sell_fruit_scope' ? { sell_fruit_scope: value }
+            : { sell: value?.sell === true, sell_fruit_scope: value?.sell_fruit_scope };
+        const previous = getAccountConfigSnapshot(accountId);
+        const result = applyConfigSnapshot({ automation }, { accountId, persist: false });
+        try { saveGlobalConfig({ throwOnError: true }); }
+        catch (error) { setAccountConfigSnapshot(accountId, previous, false); throw error; }
+        return result;
+    }
     // The legacy management route publishes one key at a time. Keep the milk
     // policy and its enable switches in one committed authorization snapshot.
     if (key === 'milk_tea_control') {
@@ -1557,6 +1618,14 @@ function getBagSeedPriority(accountId) {
     return [...getAccountConfigSnapshot(accountId).bagSeedPriority || []];
 }
 
+function getBagSeedSkip(accountId) {
+    return [...getAccountConfigSnapshot(accountId).bagSeedSkip || []];
+}
+
+function getShopWhenBagSeedsSkipped(accountId) {
+    return getAccountConfigSnapshot(accountId).shopWhenBagSeedsSkipped === true;
+}
+
 function getBagSeedFallbackStrategy(accountId) {
     return normalizeBagSeedFallbackStrategy(getAccountConfigSnapshot(accountId).bagSeedFallbackStrategy);
 }
@@ -1575,12 +1644,33 @@ function getKickoutRelogin(accountId) {
 
 /** Automatic pause: daily Beijing window, manual deadline and optional idle protection. */
 function getPauseRemainMs(accountId) {
-    const quiet = getFriendQuietHours(accountId);
+    return getPauseRemainForQuietHours(getFriendQuietHours(accountId));
+}
+
+function getPauseRemainForQuietHours(quiet) {
     const until = parsePauseUntil(quiet.pauseUntil);
     const now = Date.now();
     const idleUntil = quiet.idleProtectionEnabled === true
         ? require('../utils/idle-protection').getIdleProtectionUntil(now) : 0;
     return Math.max(0, getDailyQuietRemainMs(quiet, now), (until ? until.getTime() : 0) - now, idleUntil - now);
+}
+
+function getPersistedHarvestAutomation(accountId) {
+    const data = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+    if (!data || typeof data !== 'object' || Array.isArray(data)
+        || (Object.hasOwn(data, 'accountConfigs') && (!data.accountConfigs
+            || typeof data.accountConfigs !== 'object' || Array.isArray(data.accountConfigs)))) {
+        throw new Error('收获配置无法核对');
+    }
+    const configs = data.accountConfigs || {};
+    const raw = Object.hasOwn(configs, accountId) ? configs[accountId] : undefined;
+    if (raw !== undefined && (!raw || typeof raw !== 'object' || Array.isArray(raw))) {
+        throw new Error('账号收获配置无法核对');
+    }
+    const config = normalizeAccountConfig(raw, DEFAULT_ACCOUNT_CONFIG);
+    const friendQuietHours = normalizeFriendQuietHours(config.friendQuietHours);
+    return { automation: config.automation, friendQuietHours, friendBlacklist: config.friendBlacklist,
+        pauseRemainMs: getPauseRemainForQuietHours(friendQuietHours) };
 }
 
 /** Optional idle protection alone blocks the wire; manual quiet pauses dispatch. */
@@ -1723,8 +1813,14 @@ function setAutoBadFriendGids(accountId, gids) {
     return [...cfg.autoBadFriendGids];
 }
 
+function normalizeStealDelay(value) {
+    if (value == null || value === '') return 1;
+    const seconds = Math.trunc(Number(value));
+    return Number.isSafeInteger(seconds) ? Math.max(0, seconds) : 1;
+}
+
 function getStealDelaySeconds(accountId) {
-    return Math.max(0, Math.min(60, Number(getAccountConfigSnapshot(accountId).stealDelaySeconds) || 1));
+    return normalizeStealDelay(getAccountConfigSnapshot(accountId).stealDelaySeconds);
 }
 
 function getPlantOrderRandom(accountId) {
@@ -1820,7 +1916,9 @@ function loadAccounts() {
 
 function saveAccounts(data) {
     ensureDataDir();
-    writeJsonFileAtomic(ACCOUNTS_FILE, normalizeAccountsData(data));
+    const publicData = normalizeAccountsData(data);
+    const harvestLinks = normalizeHarvestLinks(data.harvestLinks, publicData.accounts);
+    writeJsonFileAtomic(ACCOUNTS_FILE, { ...publicData, ...(harvestLinks.length ? { harvestLinks } : {}) });
 }
 
 function getAccounts() {
@@ -1833,7 +1931,7 @@ function isAccountAutoLogin(account) {
 
 function normalizeAccountsData(data) {
     const input = data && typeof data === 'object' ? data : {};
-    const accounts = Array.isArray(input.accounts) ? input.accounts : [];
+    const accounts = Array.isArray(input.accounts) ? input.accounts.map(stripHarvestLinkFields) : [];
     const maxId = accounts.reduce((max, acc) =>
         Math.max(max, Number.parseInt(acc && acc.id, 10) || 0), 0);
 
@@ -1845,12 +1943,78 @@ function normalizeAccountsData(data) {
     return { accounts, nextId };
 }
 
+// Account binding changes and link removal are committed by one atomic write.
+function loadAccountsWithHarvestLinks({ allowMissing = false } = {}) {
+    let source;
+    try {
+        source = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'));
+    } catch (error) {
+        if (!allowMissing || error.code !== 'ENOENT') throw error;
+        source = { accounts: [], nextId: 1 };
+    }
+    if (!source || !Array.isArray(source.accounts)
+        || (Object.hasOwn(source, 'harvestLinks') && !Array.isArray(source.harvestLinks))) {
+        throw new Error('账号关联数据格式无效');
+    }
+    const accountIds = source.accounts.map(account => String(account?.id || '').trim());
+    if (accountIds.includes('') || new Set(accountIds).size !== accountIds.length) {
+        throw new Error('账号关联数据包含缺失或重复的账号编号');
+    }
+    const data = normalizeAccountsData(source);
+    const harvestLinks = normalizeHarvestLinks(source.harvestLinks, data.accounts);
+    if (source.harvestLinks && harvestLinks.length !== source.harvestLinks.length) {
+        throw new Error('账号关联数据不一致');
+    }
+    return { ...data, harvestLinks };
+}
+
+function getHarvestLink(accountId) {
+    const { harvestLinks } = loadAccountsWithHarvestLinks();
+    return getHarvestLinkSnapshot(harvestLinks, String(accountId));
+}
+
+function buildHarvestLinkSettings(data, accountId) {
+    const account = data.accounts.find(item => String(item.id) === accountId);
+    if (!account) return null;
+    const { mainAccountId, altAccountIds } = getHarvestLinkSnapshot(data.harvestLinks, accountId);
+    return {
+        mainAccountId,
+        altAccountIds,
+        eligibleMainAccountIds: data.accounts.filter(candidate => canLinkHarvestAccounts(account, candidate, data.harvestLinks))
+            .map(candidate => String(candidate.id)),
+    };
+}
+
+function getHarvestLinkSettings(accountId) {
+    return buildHarvestLinkSettings(loadAccountsWithHarvestLinks({ allowMissing: true }), String(accountId));
+}
+
+function setHarvestLink(altAccountId, mainAccountId) {
+    const data = loadAccountsWithHarvestLinks({ allowMissing: true });
+    const alt = data.accounts.find(item => String(item.id) === altAccountId);
+    const main = data.accounts.find(item => String(item.id) === mainAccountId);
+    if (!alt || (mainAccountId !== null && !main)) return { status: 404, error: '账号不存在' };
+    if (mainAccountId === altAccountId) return { status: 400, error: '账号不能关联自己' };
+    if (main && !canLinkHarvestAccounts(alt, main, data.harvestLinks)) {
+        return { status: 409, error: '请使用同属主、同平台的独立账号，且小号与大号角色不能重叠' };
+    }
+
+    const existing = data.harvestLinks.find(link => link.altAccountId === altAccountId);
+    if ((existing?.mainAccountId || null) !== mainAccountId) {
+        data.harvestLinks = data.harvestLinks.filter(link => link.altAccountId !== altAccountId);
+        if (main) data.harvestLinks.push(createHarvestLink(altAccountId, mainAccountId));
+        saveAccounts(data);
+    }
+    return { data: buildHarvestLinkSettings(data, altAccountId) };
+}
+
 function validGeneration(value) {
     return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 }
 
 function ensureAccountSessionMetadata(accountId) {
-    const data = loadAccounts(); const account = data.accounts.find(item => String(item.id) === String(accountId));
+    const data = loadAccountsWithHarvestLinks({ allowMissing: true });
+    const account = data.accounts.find(item => String(item.id) === String(accountId));
     if (!account) return null;
     let changed = false;
     for (const key of ['credentialGeneration', 'sessionGeneration']) {
@@ -1863,9 +2027,9 @@ function ensureAccountSessionMetadata(accountId) {
 function addOrUpdateAccount(account, options = {}) {
     // Authorization identities are server-owned. Request bodies and imports
     // cannot supply a live session's identity.
-    account = { ...account };
+    account = stripHarvestLinkFields(account);
     delete account.credentialGeneration; delete account.sessionGeneration;
-    const data = normalizeAccountsData(loadAccounts());
+    const data = loadAccountsWithHarvestLinks({ allowMissing: true });
     let accountId = '';
     let created = false;
     const nextAvatar = account.avatar || account.avatarUrl || account.avatar_url;
@@ -1893,7 +2057,12 @@ function addOrUpdateAccount(account, options = {}) {
                 credentialGeneration, sessionGeneration,
                 updatedAt: Date.now()
             };
-            accountId = String(data.accounts[idx].id || '');
+            const next = data.accounts[idx];
+            accountId = String(next.id || '');
+            if (rebound || harvestIdentityChanged(previous, next)
+                || (options.invalidateHarvestLinkOnCodeChange && previous.code !== next.code)) {
+                data.harvestLinks = data.harvestLinks.filter(link => link.altAccountId !== accountId && link.mainAccountId !== accountId);
+            }
         }
     } else {
         // 新建账号
@@ -1937,17 +2106,17 @@ function addOrUpdateAccount(account, options = {}) {
             ensureAccountConfig(accountId);
         }
     }
-    return data;
+    return normalizeAccountsData(data);
 }
 
 function deleteAccount(accountId) {
-    const data = normalizeAccountsData(loadAccounts());
+    const data = loadAccountsWithHarvestLinks({ allowMissing: true });
     data.accounts = data.accounts.filter(a => a.id !== String(accountId));
     if (data.accounts.length === 0) data.nextId = 1;
     saveAccounts(data);
     removeAccountConfig(accountId);
     deleteAccountCaches(accountId);
-    return data;
+    return normalizeAccountsData(data);
 }
 
 function deleteAllAccounts() {
@@ -1965,7 +2134,7 @@ function getAccountsByUser(username) {
 }
 
 function deleteAccountsByUser(username) {
-    const data = loadAccounts();
+    const data = loadAccountsWithHarvestLinks({ allowMissing: true });
     const deletedIds = [];
     data.accounts = data.accounts.filter(a => {
         if (a.username === username) {
@@ -2035,7 +2204,9 @@ function applyUserDefaultAccountPlan(username, accountId) {
     const currentConfig = getAccountConfigSnapshot(accountId);
     const kickoutRelogin = plan.config.kickoutRelogin ?? currentConfig.kickoutRelogin;
     // 默认方案只替换策略设置，保留账号独有的好友名单等数据。
-    setAccountConfigSnapshot(accountId, { ...currentConfig, ...plan.config, kickoutRelogin });
+    setAccountConfigSnapshot(accountId, { ...currentConfig, ...plan.config, kickoutRelogin }, false);
+    try { saveGlobalConfig({ throwOnError: true }); }
+    catch (error) { setAccountConfigSnapshot(accountId, currentConfig, false); throw error; }
     return getConfigSnapshot(accountId);
 }
 
@@ -2120,7 +2291,7 @@ function setSystemConfig(config) {
     if (!config || typeof config !== 'object') return null;
     globalConfig.systemConfig = {
         serverUrl: String(config.serverUrl || '').trim(),
-        clientVersion: String(config.clientVersion || '').trim(),
+        clientVersion: configuredClientVersion(config.platform || 'qq', config),
         platform: String(config.platform || 'qq').trim(),
         os: String(config.os || 'iOS').trim()
     };
@@ -2377,11 +2548,15 @@ module.exports = {
     getFriendBadRetryDate,
     saveFriendBadRetryDate,
     getBagSeedPriority,
+    getBagSeedSkip,
+    getShopWhenBagSeedsSkipped,
     getBagSeedFallbackStrategy,
     getIntervals,
     getFriendQuietHours,
+    getPersistedHarvestAutomation,
     getKickoutRelogin,
     getPauseRemainMs,
+    getSellFruitScope,
     getWirePauseRemainMs,
     getKnownFriendGids,
     setKnownFriendGids,
@@ -2411,6 +2586,9 @@ module.exports = {
     setOfflineReminder,
     deleteUserOfflineReminder,
     getAccounts,
+    getHarvestLink,
+    getHarvestLinkSettings,
+    setHarvestLink,
     isAccountAutoLogin,
     addOrUpdateAccount,
     deleteAccount,

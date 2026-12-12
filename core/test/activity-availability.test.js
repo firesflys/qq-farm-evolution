@@ -40,6 +40,8 @@ const CANDIDATE_SOURCES = [
   path.join(repoRoot, 'web', 'src', 'stores', 'activity.ts'),
   path.join(repoRoot, 'web', 'src', 'views', 'Activity.vue'),
   path.join(__dirname, 'fixtures/MilkTeaActivityPanel.vue'),
+  ...['RetiredMugeActivityPage.vue', 'RetiredMugeActivityPanel.vue', 'retired-muge-store.ts']
+    .map(file => path.join(__dirname, 'fixtures', file)),
 ];
 function fingerprintOf(file) {
   const stat = fs.statSync(file);
@@ -101,6 +103,13 @@ function compileSfcModule(absPath, resolve) {
       target = path.resolve(path.dirname(absPath), spec);
     if (spec === '@/components/activity/MilkTeaActivityPanel.vue') target = path.join(__dirname, 'fixtures/MilkTeaActivityPanel.vue');
     if (spec === '@/components/settings/MilkTeaAutomationSettings.vue') target = path.join(__dirname, 'fixtures/MilkTeaAutomationSettings.vue');
+    // Only the historical Muge page contains this sibling. A live import must
+    // still fail if the retired component accidentally comes back.
+    const retiredPanel = path.join(__dirname, 'fixtures/retired-sweet-potato/SweetPotatoActivityPanel.vue');
+    if (absPath === path.join(__dirname, 'fixtures/RetiredMugeActivityPage.vue')
+      && spec === '@/components/activity/SweetPotatoActivityPanel.vue') target = retiredPanel;
+    if (absPath === retiredPanel && ['./SweetPotatoTrades.vue', './SweetPotatoAutomation.vue'].includes(spec))
+      return { __esModule: true, default: { render: () => null } };
     if (target) {
       if (fs.existsSync(target) && target.endsWith('.vue')) {
         const child = { exports: {} };
@@ -125,8 +134,23 @@ function compileSfcModule(absPath, resolve) {
 }
 
 // ===== 自定义渲染器节点树（既有模式）=====
+// Vue 的输入框更新会查询根节点和焦点。合成节点只在本套测试中提供 DOM 类型。
+for (const name of ['Document', 'ShadowRoot']) {
+  if (name in globalThis) continue;
+  globalThis[name] = class {};
+  test.after(() => { delete globalThis[name]; });
+}
 function makeNode(tag) {
-  return { tag, tagName: String(tag).toUpperCase(), children: [], props: {}, text: '', parent: null, addEventListener() {}, removeEventListener() {}, get options() { return this.children.filter(n => n.tag === 'option'); } };
+  return {
+    getRootNode() {
+      let node = this;
+      while (node.parent) node = node.parent;
+      return node;
+    },
+    tag, tagName: String(tag).toUpperCase(), children: [], props: {}, text: '', parent: null,
+    addEventListener() {}, removeEventListener() {},
+    get options() { return this.children.filter(n => n.tag === 'option'); },
+  };
 }
 const nodeOps = {
   createElement: tag => makeNode(tag),
@@ -331,6 +355,10 @@ function mountHistoricalActivityPage(api, sharedPinia) {
   return mountActivityPage(api, sharedPinia, path.join(__dirname, 'fixtures/RetiredMilkTeaView.vue'));
 }
 
+function mountRetiredMugePage(api, sharedPinia) {
+  return mountActivityPage(api, sharedPinia, path.join(__dirname, 'fixtures/RetiredMugeActivityPage.vue'));
+}
+
 function mountRetiredFriendRecallPage(api) {
   return mountActivityPage(api, undefined, path.join(__dirname, 'fixtures/RetiredFriendRecallView.vue'));
 }
@@ -338,7 +366,7 @@ function mountRetiredFriendRecallPage(api) {
 function snapshot(extra = {}) {
   return { title: '奶茶热销中', timing: { endTime: 0, phase: 'open' }, summary: {}, rules: [], ...extra };
 }
-module.exports = { vue, pinia, WEB, compileSfcModule, evaluateModule, render, makeNode, textOf, findAll, buttonsOf, click, flush, waitFor, storeHarness, historicalStoreHarness, mountActivityPage, mountHistoricalActivityPage, mountRetiredFriendRecallPage, apiMock, deferred, snapshot, privateDir, assertWriteInsidePrivateDir, isInsideOrEqualDir, fingerprintsBefore, fingerprintOf };
+module.exports = { vue, pinia, WEB, compileSfcModule, evaluateModule, render, makeNode, textOf, findAll, buttonsOf, click, flush, waitFor, storeHarness, historicalStoreHarness, mountActivityPage, mountHistoricalActivityPage, mountRetiredMugePage, mountRetiredFriendRecallPage, apiMock, deferred, snapshot, privateDir, assertWriteInsidePrivateDir, isInsideOrEqualDir, fingerprintsBefore, fingerprintOf };
 if (require.main === module) {
   test('历史奶茶：unavailable 撤下奶茶活动；普通刷新/一键零新增读写；手动重查仅一次', async () => {
     const { store, api } = historicalStoreHarness();
@@ -381,7 +409,7 @@ if (require.main === module) {
 if (require.main === module) test('历史奶茶：夹具写边界：越界零创建零写，合法可写；权限选择真实不同值并恢复', () => {
   const count = { mkdir:0, write:0 };
   const write = (target, content) => { const dest=assertWriteInsidePrivateDir(target); count.mkdir++;fs.mkdirSync(path.dirname(dest),{recursive:true});count.write++;fs.writeFileSync(dest,content); };
-  const source=CANDIDATE_SOURCES[0], before=fingerprintOf(source);
+  const source=CANDIDATE_SOURCES[0]; const before=fingerprintOf(source);
   assert.throws(()=>write(source,'bad'),/越界/);assert.deepEqual(count,{mkdir:0,write:0});assert.deepEqual(fingerprintOf(source),before);
   const dest=path.join(privateDir,'guarded','valid.txt');write(dest,'fixture');assert.deepEqual(count,{mkdir:1,write:1});assert.equal(fs.readFileSync(dest,'utf8'),'fixture');
   const original=fs.statSync(dest).mode & 0o777;const changed=original === 0o600 ? 0o640 : 0o600;

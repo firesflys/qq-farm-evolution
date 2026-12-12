@@ -2,6 +2,14 @@ import { defineStore } from 'pinia'
 import { computed, ref, toRaw } from 'vue'
 import api from '@/api'
 
+const mallGiftLabels: Record<string, string> = {
+  ready: '今日可领取',
+  claimed: '今日已领取',
+  unavailable: '今日暂无可领礼包',
+  unknown: '正在核对限购记录，今天不会重复领取',
+  unconfirmed: '商城暂未返回完整的领取条件',
+}
+
 export const useRanchStore = defineStore('ranch', () => {
   const accountId = ref('')
   const view = ref('animals')
@@ -51,17 +59,28 @@ export const useRanchStore = defineStore('ranch', () => {
   const reads = new Map<string, Promise<any>>()
   let optionsSequence = 0
   const uncertain = computed(() => ['pending', 'unknown', 'partial'].includes(result.value?.outcome || '')
+    && !(result.value?.action === 'claimMallGift' && result.value?.automatic)
+    && result.value?.stealReview !== 'checking'
     && !(result.value?.action === 'cleanFriend' && result.value?.cleanReview === 'deferred'))
+  const mallGiftLabel = computed(() => {
+    if (loading.value)
+      return '查询中…'
+    if (readError.value)
+      return '重新查询'
+    return mallGiftLabels[state.value?.mallGift?.status] || '查看今日礼包'
+  })
   const blocked = computed(() => !state.value || readError.value || loading.value || preparing.value || operating.value || acknowledging.value || uncertain.value || !!state.value?.sceneRecoveryRequired)
   let generation = 0
   let readSequence = 0
   let confirmationSequence = 0
   let friendReadSequence = 0
+  let friendDetailFlight: Promise<any> | undefined
   const controllers = new Set<AbortController>()
   const outcomes = new Map<string, any>()
   function cancel() {
     void closeQuote()
     generation++
+    friendDetailFlight = undefined
     optionsSequence++
     reads.clear()
     loadingOptions.value = false
@@ -131,33 +150,81 @@ export const useRanchStore = defineStore('ranch', () => {
     error.value = body?.error || e?.message || '牧场请求暂时失败，请稍后重试'
     errorCode.value = body?.code || ''
   }
-  async function readFriend(gid?: string) {
+  async function readFriend(gid?: string, lookupSignal?: AbortSignal) {
     const id = accountId.value
-    if (!id || (gid && acknowledging.value))
+    if (!id || lookupSignal?.aborted || (gid && !lookupSignal && acknowledging.value))
       return null
     const token = generation
-    const sequence = gid ? ++friendReadSequence : friendReadSequence
+    const manual = gid && !lookupSignal
+    const sequence = manual ? ++friendReadSequence : friendReadSequence
+    if (!gid) return requestFriend()
+    // Manual selection and the roster reader share one friend scene per account.
+    const prior = friendDetailFlight
+    const flight = (prior || Promise.resolve()).catch(() => {}).then(() => {
+      if (generation !== token || lookupSignal?.aborted || (manual && sequence !== friendReadSequence)) return null
+      return requestFriend()
+    })
+    friendDetailFlight = flight
+    try { return await flight }
+    finally { if (friendDetailFlight === flight) friendDetailFlight = undefined }
+
+    async function requestFriend() {
+      const request = requestConfig(id, token)
+      const abort = () => request.controller.abort()
+      lookupSignal?.addEventListener('abort', abort, { once: true })
+      try {
+        const { data } = await api.get(gid ? '/api/ranch/friend' : '/api/ranch/friends', {
+          ...request.config,
+          ...(gid ? { params: { gid, ...(lookupSignal && { lookup: '1' }) } } : { timeout: 65000 }),
+        })
+        if (generation !== token || lookupSignal?.aborted || (manual && sequence !== friendReadSequence))
+          return null
+        if (data?.ok !== true || data.data?.sceneRecoveryRequired)
+          throw Object.assign(new Error(data?.error || '好友牧场暂不可用，请稍后刷新'), {
+            response: { data: data?.data?.sceneRecoveryRequired ? { code: 'RANCH_SCENE_RECOVERING', error: '正在恢复农场场景' } : data },
+          })
+        const receipt = data.data?.cleanOperation
+        const steal = data.data?.stealOperation
+        if (steal?.outcome === 'reconciled' && steal.id === result.value?.id && data.data?.host === gid
+          && steal.friendGid === gid && result.value?.friendGid === gid && steal.action === 'stealFriend') {
+          result.value = steal
+          outcomes.set(id, steal)
+        }
+        if (manual && data.data?.host === gid && result.value?.outcome === 'unknown' && result.value?.friendGid === gid
+          && receipt?.id === result.value?.id && receipt?.action === 'cleanFriend' && receipt.friendGid === gid && receipt.outcome === 'acknowledged') {
+          result.value = receipt
+          outcomes.set(id, receipt)
+        }
+        return data.data
+      }
+      finally {
+        lookupSignal?.removeEventListener('abort', abort)
+        controllers.delete(request.controller)
+      }
+    }
+  }
+  async function refreshAutomaticReceipt() {
+    const id = accountId.value
+    const operation = result.value
+    if (!id || !operation?.id || operation.action === 'cleanFriend' || operating.value || acknowledging.value
+      || !['pending', 'unknown', 'partial'].includes(operation.outcome)) {
+      return
+    }
+    const token = generation
     const request = requestConfig(id, token)
     try {
-      const { data } = await api.get(gid ? '/api/ranch/friend' : '/api/friends', {
-        ...request.config,
-        ...(gid && { params: { gid } }),
-      })
-      if (generation !== token || (gid && sequence !== friendReadSequence))
-        return null
-      if (data?.ok !== true || data.data?.sceneRecoveryRequired)
-        throw new Error(data?.error || '好友牧场暂不可用，请稍后刷新')
-      const receipt = data.data?.cleanOperation
-      if (gid && data.data?.host === gid && result.value?.outcome === 'unknown' && result.value?.friendGid === gid
-        && receipt?.id === result.value?.id && receipt?.action === 'cleanFriend' && receipt.friendGid === gid && receipt.outcome === 'acknowledged') {
-        result.value = receipt
-        outcomes.set(id, receipt)
+      const { data } = await api.get('/api/ranch/operation', { ...request.config, params: { operationId: operation.id } })
+      if (token !== generation || result.value !== operation || !data?.ok || data.data?.id !== operation.id
+        || data.data.action !== operation.action || data.data.friendGid !== operation.friendGid) return
+      result.value = data.data
+      outcomes.set(id, data.data)
+      if (!uncertain.value && !data.data.stealReview && data.data.outcome !== 'unknown') {
+        error.value = ''
+        errorCode.value = ''
       }
-      return data.data
     }
-    finally {
-      controllers.delete(request.controller)
-    }
+    catch { /* The worker continues the readback after a panel disconnect. */ }
+    finally { controllers.delete(request.controller) }
   }
   async function reportFriendPanel() {
     const id = accountId.value
@@ -285,7 +352,7 @@ export const useRanchStore = defineStore('ranch', () => {
           continue
         const state = await readSnapshot(id, token, 'shop', shop)
         if (state.sceneRecoveryRequired || String(state.shop?.shopId) !== shop)
-          throw new Error('该商店尚未读到，请稍后刷新选项')
+          throw new Error('商店暂时不可用，请刷新选项')
       }
     }
     catch (e: any) {
@@ -297,6 +364,10 @@ export const useRanchStore = defineStore('ranch', () => {
         loadingOptions.value = false
     }
   }
+  function clearMallGift() {
+    if (state.value?.mallGift)
+      state.value = { ...state.value, mallGift: undefined }
+  }
   async function refresh(nextView = view.value, nextShop = shopId.value) {
     const id = accountId.value
     if (!id || operating.value || acknowledging.value)
@@ -307,12 +378,14 @@ export const useRanchStore = defineStore('ranch', () => {
     preparing.value = false
     view.value = nextView
     shopId.value = nextShop
+    if (nextView === 'mallGift' || nextView === 'animals')
+      clearMallGift()
     loading.value = true
     error.value = ''
     errorCode.value = ''
     void closeQuote()
     try {
-      const snapshot = await readSnapshot(id, token, nextView, nextShop)
+      const snapshot = await readSnapshot(id, token, nextView === 'animals' ? 'overview' : nextView, nextShop)
       if (generation !== token || sequence !== readSequence)
         return false
       state.value = snapshot
@@ -334,9 +407,11 @@ export const useRanchStore = defineStore('ranch', () => {
           controllers.delete(request.controller)
         }
       }
-      else if (!(previous?.action === 'cleanFriend' && (['acknowledged', 'not_sent'].includes(previous.outcome) || previous.cleanReview === 'deferred')
+      else if (!(previous?.id && (['confirmed', 'reconciled', 'replanned', 'acknowledged', 'not_sent', 'connection_closed'].includes(previous.outcome)
+        || (previous.action === 'cleanFriend' && previous.cleanReview === 'deferred'))
         && observed?.id === previous.id && ['pending', 'unknown', 'partial'].includes(observed.outcome))) {
-        result.value = previous?.outcome === 'unknown' && previous.cleanReview !== 'deferred' && observed?.id !== previous.id ? previous : observed || null
+        result.value = previous?.outcome === 'unknown' && !previous.automatic && !previous.stealReview
+          && previous.cleanReview !== 'deferred' && observed?.id !== previous.id ? previous : observed || null
       }
       outcomes.set(id, result.value)
       return true
@@ -417,6 +492,8 @@ export const useRanchStore = defineStore('ranch', () => {
     clearQuote()
     operating.value = true
     error.value = ''
+    if (selected.intent.action === 'claimMallGift')
+      clearMallGift()
     // A re-entered panel can observe a newer result before this HTTP request settles.
     const lastOutcome = outcomes.get(id)
     const pendingOutcome = { id: selected.id, action: selected.intent.action, outcome: 'unknown', label: selected.label, message: '请求结果正在确认；不会自动重试' }
@@ -436,13 +513,16 @@ export const useRanchStore = defineStore('ranch', () => {
         return false
       result.value = data.data
       if (data.data.snapshot) {
-        state.value = { ...data.data.snapshot, lastOperation: data.data, sceneRecoveryRequired: data.data.sceneRecoveryRequired }
+        state.value = { ...data.data.snapshot, dailyEarnings: data.data.dailyEarnings ?? data.data.snapshot.dailyEarnings, lastOperation: data.data, sceneRecoveryRequired: data.data.sceneRecoveryRequired }
         rememberOptions(state.value)
       }
-      else if (data.data.refreshRequired) {
-        readError.value = true
+      else {
+        if (state.value && data.data.dailyEarnings)
+          state.value = { ...state.value, dailyEarnings: data.data.dailyEarnings }
+        if (data.data.refreshRequired)
+          readError.value = true
       }
-      return data.data.outcome === 'confirmed'
+      return ['confirmed', 'reconciled'].includes(data.data.outcome)
     }
     catch (e: any) {
       if (!ownsOutcome())
@@ -478,8 +558,10 @@ export const useRanchStore = defineStore('ranch', () => {
       const action = selected.intent?.action
       const feedOperation = action === 'addGrass' || (action === 'buy' && String(selected.intent?.input?.goodsId) === '10001' && String(selected.intent?.input?.shopId) === '6')
       const message = action === 'cleanFriend' ? '程序将自动核对清理结果'
-        : feedOperation ? '牧草操作状态暂未确认，程序会自动读取库存，不会重发原单' : '请求状态暂未确认，请刷新核对；不会自动重试'
-      const uncertain = { id: selected.id, action, feedOperation, friendGid: selected.intent?.input?.hostGid, outcome: 'unknown', label: selected.label, message }
+        : action === 'stealFriend' ? '程序将自动核验好友货架'
+          : feedOperation ? '牧草操作状态暂未确认，程序会自动读取库存，不会重发原单' : '正在自动核对操作记录，原单不会重发'
+      const uncertain = { id: selected.id, action, feedOperation, ...(action === 'stealFriend' && { stealReview: 'checking' }),
+        friendGid: selected.intent?.input?.hostGid, outcome: 'unknown', label: selected.label, message }
       outcomes.set(id, uncertain)
       if (generation === token) {
         if (e?.code !== 'ERR_CANCELED')
@@ -500,7 +582,7 @@ export const useRanchStore = defineStore('ranch', () => {
     const id = accountId.value
     if (!selected || typeof operationId !== 'string' || !operationId || !uncertain.value || operating.value || loading.value || acknowledging.value)
       return false
-    if (selected.action === 'cleanFriend' && (selected.cleanReview !== 'not_admitted' || readingCleanOperation.value))
+    if (selected.automatic || selected.stealReview || (selected.action === 'cleanFriend' && (selected.cleanReview !== 'not_admitted' || readingCleanOperation.value)))
       return false
     const token = generation
     const request = requestConfig(id, token)
@@ -580,5 +662,5 @@ export const useRanchStore = defineStore('ranch', () => {
       return false
     }
   }
-  return { accountId, view, shopId, state, loading, preparing, operating, acknowledging, readingCleanOperation, cleanOperationError, error, errorCode, quote, reviewNotice, result, uncertain, blocked, automation, savingAutomation, optionState, optionShops, optionError, loadingOptions, loadOptions, loadAutomation: () => automationRequest(), saveAutomation: automationRequest, bind, cancel, refresh, refreshCleanOperation, readFriend, reportFriendPanel, prepare, execute, acknowledge, closeQuote }
+  return { accountId, view, shopId, state, mallGiftLabel, loading, preparing, operating, acknowledging, readingCleanOperation, cleanOperationError, error, errorCode, quote, reviewNotice, result, uncertain, blocked, automation, savingAutomation, optionState, optionShops, optionError, loadingOptions, loadOptions, loadAutomation: () => automationRequest(), saveAutomation: automationRequest, bind, cancel, refresh, refreshCleanOperation, refreshAutomaticReceipt, readFriend, reportFriendPanel, prepare, execute, acknowledge, closeQuote }
 })

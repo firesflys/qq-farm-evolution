@@ -1,30 +1,17 @@
-const fs = require('node:fs');
-const path = require('node:path');
+'use strict';
+
 const crypto = require('node:crypto');
-const { strictServerBusinessError } = require('./operation-error-meta');
-const I64_MAX = 0x7FFFFFFFFFFFFFFFn;
-const MAX_COUNT_PER_ORDER = 99;
-const MAX_JOURNAL_TARGETS = 128;
-const AUTO_SALE_LOCK_CODE = 1003005;
-const AUTO_SALE_LOCK_COOLDOWN_MS = 60_000;
-const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const quoteFingerprint = digest;
-const fail = (message, code = 'COMMERCE_STATE') => Object.assign(new Error(message), { code });
-function decimalOf(value) {
-  if (typeof value === 'number' && !Number.isSafeInteger(value)) return '';
-  if (value == null || typeof value === 'boolean') return '';
-  const text = String(value);
-  return /^(?:0|[1-9]\d*)$/.test(text) && BigInt(text) <= I64_MAX ? text : '';
-}
-function assertPositiveInt(value, label, max = I64_MAX) {
-  const text = decimalOf(value);
-  if (!text || BigInt(text) <= 0n || BigInt(text) > BigInt(max)) throw fail(`${label}必须为范围内的正整数`, 'COMMERCE_ARGS');
-  return text;
-}
-function assertConfirmation(request, sale = false) {
-  if (typeof request?.operationId !== 'string' || !/^[\w-]{16,76}$/.test(request.operationId)) throw fail('操作标识无效', 'COMMERCE_ARGS');
-  if (!sale && (typeof request.quoteFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(request.quoteFingerprint))) throw fail('确认报价无效', 'COMMERCE_ARGS');
-}
+const {
+  MAX_COUNT_PER_ORDER, MAX_JOURNAL_TARGETS, assertConfirmation, digest, quoteFingerprint, fail, decimalOf,
+  assertPositiveInt, walletBalance, requireAffordable, commerceAccountKey, ownership,
+  exclusive, safeTarget, readJournal, writeJournal, writeCommerceRecord, guardedWrite,
+} = require('./commerce-ledger');
+const {
+  getSaleQualification, bagItemQuote, bagSalePanelState, saleHolds, bagSaleQuote, bagTarget,
+  verifyBagSale,
+} = require('./bag-sale');
+const { guardedDogFeeding, getDogAutoFeedingAt, runDogAutoFeeding } = require('./dog-feeding');
+
 function shopGoodsQuote({ goodsId, price, currencyId, itemId, itemCount, limitCount, boughtNum, requiredLevel, unlocked, conds = [] }) {
   return { goodsId: decimalOf(goodsId), price: decimalOf(price), currencyId: decimalOf(currencyId),
     itemId: decimalOf(itemId), itemCount: decimalOf(itemCount), limitCount: decimalOf(limitCount),
@@ -42,194 +29,96 @@ function shopPanelFields(goods, kind, requiredLevel = 0) {
     limitCountDec: quote.limitCount, boughtNumDec: quote.boughtNum, currencyId,
     quoteKnown: valid, quoteFingerprint: valid ? digest(quote) : '', shopKind: kind };
 }
-function getSaleQualification(itemId) {
+function shopRequiredLevel(goods) {
+  let level = 0;
+  for (const cond of goods.conds || []) {
+    if (Number(cond.type) !== 1 || !decimalOf(cond.param)) throw fail('购买条件尚未核实', 'COMMERCE_COND');
+    level = Math.max(level, Number(cond.param));
+  }
+  return level;
+}
+
+// A batch reuses the worker's own read snapshots, even after a purchase clears the panel cache.
+const illustratedSnapshots = new Map();
+let seedPurchaseRevision = 0;
+async function readIllustratedPurchaseSnapshot(kind, read) {
+  const owner = ownership();
+  const revision = seedPurchaseRevision;
+  const value = await read();
+  if (!value || !owner.valid() || kind === 'seed' && revision !== seedPurchaseRevision) return value;
+  for (const [id, snapshot] of illustratedSnapshots) {
+    if (!snapshot.owner.valid() || snapshot.expiresAt <= Date.now()) illustratedSnapshots.delete(id);
+  }
+  while (illustratedSnapshots.size >= 32) illustratedSnapshots.delete(illustratedSnapshots.keys().next().value);
+  const id = crypto.randomUUID();
+  illustratedSnapshots.set(id, { kind, value, owner, expiresAt: Date.now() + 120_000, used: new Set() });
+  return { ...value, purchaseSnapshotId: id };
+}
+
+function getIllustratedPurchaseRead(id, kind) {
+  const snapshot = illustratedSnapshots.get(id);
+  if (!snapshot || snapshot.kind !== kind || !snapshot.owner.valid()) {
+    throw fail('购买读取的连接已失效，请刷新后核对', 'COMMERCE_OWNER');
+  }
+  if (snapshot.expiresAt <= Date.now()) throw fail('购买报价已过期，请重新读取', 'COMMERCE_SNAPSHOT_EXPIRED');
+  return snapshot;
+}
+
+function getIllustratedPurchaseGoods(request, goodsId, count) {
+  const { shopSnapshotId, illustratedSnapshotId, fruitId, seedId, seedLevel, expectedPrice } = request.illustrated;
+  if (request.shopKind !== 'seed' || count !== '1' || !decimalOf(expectedPrice)) throw fail('图鉴购买参数无效', 'COMMERCE_ARGS');
+  const shop = getIllustratedPurchaseRead(shopSnapshotId, 'seed');
+  const illustrated = getIllustratedPurchaseRead(illustratedSnapshotId, 'illustrated');
+  const entry = illustrated.value.items?.find(row => decimalOf(row.seed_id) === decimalOf(fruitId));
   const config = require('../config/gameConfig');
-  const info = config.getItemById(Number(itemId));
-  if (info?.catalogOnly) return { sellable: false, priceId: 0, price: '' };
-  const direct = /^(\d+):(\d+)$/.exec(String(info?.sells || ''));
-  const conditional = Boolean(info?.sell_cond && !info?.sells);
-  const sellable = !conditional && Boolean(direct || config.getPlantByFruitId(Number(itemId)));
-  return { sellable, priceId: direct ? Number(direct[1]) : Number(info?.price_id || 0),
-    price: decimalOf(direct ? direct[2] : info?.price) };
-}
-function bagItemQuote(id, stacks) {
-  const qualification = getSaleQualification(id);
-  return { id: String(id), ...qualification, stacks: stacks.filter(row => String(row.id) === String(id)).map(row => ({
-    uid: decimalOf(row.uidDec ?? row.uid) || '0', count: decimalOf(row.countDec ?? row.count),
-    locked: row.locked === true || row.is_locked === true,
-    mutants: (row.mutantTypes || row.mutant_types || []).map(decimalOf).sort(),
-  })).sort((a, b) => a.uid.localeCompare(b.uid)) };
-}
-function bagSaleQuote(items, prices) { return { items, prices }; }
-function bagTarget({ id, uid }) { return `bag:${id}:${uid}`; }
-function confirmsBagSale(result, group) {
-  return Array.isArray(result?.sell_items) && result.sell_items.length === group.length
-    && group.every(row => result.sell_items.some(sold => {
-      const uid = decimalOf(sold?.uid);
-      return decimalOf(sold?.id) === row.id && decimalOf(sold?.count) === row.count
-        && (sold?.uid == null || uid === '0' || uid === row.uid);
-    }));
-}
-function walletBalance(currencyId, state = require('../utils/network').getUserState()) {
-  const key = { 1001: 'gold', 1002: 'coupon', 1004: 'diamond', 1005: 'goldBean' }[currencyId];
-  const amount = key ? decimalOf(state?.[key]) : '';
-  return { known: amount !== '', amount };
-}
-function requireAffordable(currency, unit, count) {
-  if (unit === '0') return;
-  const balance = walletBalance(currency);
-  if (!balance.known) throw fail('余额未知，请刷新后确认', 'COMMERCE_BALANCE_UNKNOWN');
-  if (BigInt(balance.amount) < BigInt(unit) * BigInt(count)) throw fail('余额不足，已取消交易', 'COMMERCE_INSUFFICIENT');
-}
-function commerceAccountKey() {
-  const network = require('../utils/network');
-  return digest([String(process.env.FARM_ACCOUNT_ID || ''), String(network.getUserState()?.gid || '')]).slice(0, 24);
-}
-function ownership() {
-  const network = require('../utils/network');
-  const account = commerceAccountKey();
-  const ws = network.getWs();
-  const epochs = () => {
-    const game = globalThis.__farmSessionBridge?.readFacts()?.game;
-    return game ? `${game.connectionEpoch}:${game.loginEpoch}` : '';
-  };
-  const epoch = epochs();
-  const valid = () => account === commerceAccountKey() && network.isConnected() && ws === network.getWs() && epochs() === epoch;
-  if (!valid()) throw fail('账号连接尚未就绪', 'COMMERCE_OWNER');
-  return { account, key: `${account}:${epoch}`, connection: ws, valid };
-}
-let active = false;
-async function exclusive(task) {
-  if (active) throw fail('交易处理中，请勿重复提交', 'COMMERCE_BUSY');
-  active = true;
-  try { return await task(); } finally { active = false; }
-}
-function safeTarget(root, target) {
-  const base = path.resolve(root); const file = path.resolve(target);
-  if (!file.startsWith(base + path.sep)) throw fail('交易记录路径越界');
-  for (let dir = file;; dir = path.dirname(dir)) {
-    try { if (fs.lstatSync(dir).isSymbolicLink()) throw fail('交易记录路径含符号链接'); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (dir === path.dirname(dir)) break;
+  const plant = config.getPlantByFruitId(Number(fruitId));
+  const seed = plant?.seed_id || seedId; // The admin route supplies the existing nongme fallback for unmapped fruits.
+  const requiredLevel = Number(config.getItemById(Number(seed))?.level) || Number(seedLevel);
+  if (entry?.unlocked !== false || !Number.isSafeInteger(Number(seed)) || Number(seed) <= 0
+    || decimalOf(seed) !== decimalOf(seedId) || !Number.isSafeInteger(requiredLevel) || requiredLevel <= 0) {
+    throw fail('该图鉴条目已解锁或种子不匹配', 'COMMERCE_STALE');
   }
-  return file;
+  const goods = shop.value.goods_list?.find(row => decimalOf(row.id) === goodsId);
+  if (!goods || decimalOf(goods.item_id) !== decimalOf(seed)) throw fail('该商品与图鉴种子不匹配', 'COMMERCE_STALE');
+  if (decimalOf(goods.price) !== decimalOf(expectedPrice)) throw fail('商品价格已变化，请刷新', 'COMMERCE_QUOTE_CHANGED');
+  return { goods, requiredLevel, used: shop.used.has(goodsId) };
 }
-function journalFile(owner) {
-  const root = require('../config/runtime-paths').getDataDir();
-  return safeTarget(root, path.join(root, 'manual-commerce', `${owner}.json`));
-}
-function readJournal(owner) {
-  const file = journalFile(owner);
-  let value;
-  try {
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 256 * 1024) throw fail('交易记录不可读');
-    value = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (error) {
-    if (error.code === 'ENOENT') return { version: 1, owner, targets: {}, receipts: [] };
-    throw fail('交易记录损坏或不可读，已暂停提交', 'COMMERCE_JOURNAL');
+
+function invalidateSeedPurchaseQuotes(goodsId) {
+  seedPurchaseRevision++;
+  for (const snapshot of illustratedSnapshots.values()) {
+    if (snapshot.kind === 'seed') snapshot.used.add(goodsId);
   }
-  if (value?.version !== 1 || value.owner !== owner || !value.targets || Array.isArray(value.targets)
-    || typeof value.targets !== 'object' || !Array.isArray(value.receipts) || value.receipts.length > 64
-    || Object.keys(value.targets).length > MAX_JOURNAL_TARGETS || Object.entries(value.targets).some(([key, entry]) =>
-      !/^(?:mall|shop|bag):[\w:-]{1,150}$/.test(key) || !entry || !/^[a-f0-9]{64}$/.test(entry.digest)
-      || !/^[a-f0-9]{64}$/.test(entry.basis) || !['declared', 'rejected'].includes(entry.status) || !Number.isSafeInteger(entry.at)
-      || entry.autoSaleLock !== undefined && (!key.startsWith('bag:') || entry.status !== 'rejected'
-        || !['mixed', 'single', 'explicit_open'].includes(entry.autoSaleLock)))) {
-    throw fail('交易记录格式异常，已暂停提交', 'COMMERCE_JOURNAL');
-  }
-  if (value.receipts.some(row => !row || !/^[\w-]{16,82}$/.test(String(row.id)) || !/^[a-f0-9]{64}$/.test(String(row.digest)))) throw fail('交易回执格式异常', 'COMMERCE_JOURNAL');
-  return value;
 }
-function writeJournal(owner, value) {
-  const file = journalFile(owner); const dir = path.dirname(file);
-  const text = JSON.stringify(value);
-  if (Buffer.byteLength(text) > 256 * 1024) throw fail('交易记录超过上限');
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const temp = safeTarget(require('../config/runtime-paths').getDataDir(), path.join(dir, `.${crypto.randomUUID()}.tmp`));
-  try {
-    const fd = fs.openSync(temp, 'wx', 0o600);
-    try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.renameSync(temp, file);
-    const parent = fs.openSync(dir, 'r');
-    try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
-  } finally { fs.rmSync(temp, { force: true }); }
-}
-function definitelyUnsent(error) {
-  return error?.isGovernedRejection === true && ['budget_total', 'budget_method', 'budget_friend'].includes(error.governedReason)
-    && error.business !== true && error.isServerBusinessError !== true && error.serverErrorCode == null
-    && error.unknown !== true && error.code == null;
-}
-function autoSalePaused(error) {
-  return error?.code === 'LOCAL_BUSINESS_PAUSED' && Number.isFinite(error.pauseRemainMs) && error.pauseRemainMs > 0
-    && error.business !== true && error.isServerBusinessError !== true && error.serverErrorCode == null && error.unknown !== true;
-}
-function automaticSaleNotSent(error) {
-  return autoSalePaused(error) || ((error?.isLocalRequestRejection === true || error?.isSessionAuthorityRejection === true) && error.business !== true
-    && error.isServerBusinessError !== true && error.serverErrorCode == null && error.unknown !== true);
-}
-async function guardedWrite(owner, keys, payload, operationId, send, confirmed, invalidate, options = {}) {
-  if (!/^[\w-]{16,80}$/.test(String(operationId))) throw fail('缺少有效操作标识', 'COMMERCE_ARGS');
-  const requestDigest = digest(payload); const basis = digest(payload.quote || payload.quotes || payload); const journal = readJournal(owner.account);
-  const receipt = journal.receipts.find(row => row.id === operationId);
-  if (receipt) {
-    if (receipt.digest !== requestDigest) throw fail('操作标识与内容不匹配', 'COMMERCE_ARGS');
-    return { commerceConfirmed: true, replayed: true };
-  }
-  const priorLockClaims = new Map();
-  for (const key of keys) {
-    const previous = journal.targets[key];
-    if (!previous) continue;
-    if (previous.status === 'rejected' && (options.automaticSale ? previous.autoSaleLock : previous.basis !== basis)) {
-      if (options.automaticSale) priorLockClaims.set(key, previous);
-      delete journal.targets[key];
-    } else throw fail('该目标有暂停或未确认交易，请刷新或在游戏内核对；不会重复发送', 'COMMERCE_PENDING');
-  }
-  if (Object.keys(journal.targets).length + keys.length > MAX_JOURNAL_TARGETS) throw fail('未确认交易已达上限');
-  for (const key of keys) journal.targets[key] = { digest: requestDigest, basis, status: 'declared', at: Date.now() };
-  try { writeJournal(owner.account, journal); } catch { throw fail('交易声明保存失败，已取消提交', 'COMMERCE_PERSIST'); }
-  let reply;
-  try {
-    if (!owner.valid()) throw Object.assign(fail('账号连接已变化', 'COMMERCE_OWNER'), { isLocalRequestRejection: true });
-    reply = await send();
-  } catch (error) {
-    const serverCode = options.automaticSale ? strictServerBusinessError(error)?.code
-      : (error?.isServerBusinessError === true && Number.isSafeInteger(error.serverErrorCode) && error.serverErrorCode !== 0 ? error.serverErrorCode : null);
-    if (serverCode && (!options.automaticSale || owner.valid())) {
-      for (const key of keys) {
-        if (!options.automaticSale) journal.targets[key].status = 'rejected';
-        else if (serverCode === AUTO_SALE_LOCK_CODE) {
-          Object.assign(journal.targets[key], { status: 'rejected', at: Date.now(),
-            autoSaleLock: keys.length > 1 ? 'mixed' : options.explicitlyOpen ? 'explicit_open' : 'single' });
-        } else delete journal.targets[key];
-      }
-      try { writeJournal(owner.account, journal); } catch { /* retain the original conservative declaration */ }
-      if (!options.automaticSale || owner.valid()) invalidate?.();
-      if (options.automaticSale) throw Object.assign(fail('服务端拒绝了自动出售', 'COMMERCE_REJECTED'), { serverErrorCode: serverCode });
-      throw fail('服务端拒绝了交易；已暂停该目标，待新鲜价格或额度变化后重新确认', 'COMMERCE_REJECTED');
+
+// Acknowledgement retires exactly the reviewed claims. It sends no Sell RPC,
+// and rotates this item's quote so an old browser request cannot be replayed.
+async function reviewBagSale(request) {
+  const id = assertPositiveInt(request?.id, '物品ID', 0x7FFFFFFF);
+  if (request?.confirmed !== true || !Array.isArray(request.holds) || !request.holds.length || request.holds.length > MAX_JOURNAL_TARGETS)
+    throw fail('请先核对游戏内库存，再确认这笔记录', 'COMMERCE_ARGS');
+  const owner = ownership();
+  return exclusive(async () => {
+    const warehouse = require('./warehouse');
+    const bag = await warehouse.getBag();
+    if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
+    if (!Array.isArray(bag?.item_bag?.items)) throw fail('无法核实当前库存，请刷新背包', 'COMMERCE_STALE');
+    const journal = readJournal(owner.account);
+    const quote = bagItemQuote(id, warehouse.getBagItems(bag), journal.saleReviews?.[id]);
+    const holds = saleHolds(id, journal);
+    if (digest(quote) !== request.quote || !holds.length || holds.length !== request.holds.length
+      || !holds.every(hold => request.holds.includes(hold.token))) {
+      warehouse.invalidatePanelBagCache();
+      throw fail('库存或待核对的记录已变化，请重新打开背包', 'COMMERCE_STALE');
     }
-    const unsent = definitelyUnsent(error) || (options.automaticSale && automaticSaleNotSent(error));
-    if (unsent) {
-      for (const key of keys) {
-        if (priorLockClaims.has(key)) journal.targets[key] = priorLockClaims.get(key);
-        else delete journal.targets[key];
-      }
-      try { writeJournal(owner.account, journal); } catch { /* original declaration remains authoritative */ }
-    }
-    if (!options.automaticSale || owner.valid()) invalidate?.();
-    if (options.automaticSale && unsent) throw error;
-    throw fail('交易结果未确认，已停止；请刷新或在游戏内核对，不会自动重试', 'COMMERCE_UNKNOWN');
-  }
-  if ((options.automaticSale && !owner.valid()) || !confirmed(reply)) {
-    if (!options.automaticSale || owner.valid()) invalidate?.();
-    throw fail('回复未确认交易结果，已保留声明阻止重复发送', 'COMMERCE_UNKNOWN');
-  }
-  for (const key of keys) delete journal.targets[key];
-  journal.receipts = [{ id: operationId, digest: requestDigest }, ...journal.receipts].slice(0, 64);
-  try { writeJournal(owner.account, journal); } catch { /* confirmed effect remains confirmed; persistent declaration prevents repeats */ }
-  if (owner.valid()) invalidate?.();
-  return reply;
+    for (const hold of holds) delete journal.targets[bagTarget({ id, uid: hold.uid })];
+    (journal.saleReviews ??= {})[id] = crypto.randomUUID();
+    try { writeJournal(owner.account, journal); } catch { throw fail('核对记录保存失败，请刷新后核实', 'COMMERCE_PERSIST'); }
+    warehouse.invalidatePanelBagCache();
+    return { reviewed: holds.length };
+  });
 }
+
 function recordMallFailure(failurePhase) {
   try { require('./daily-feedback').getDailyFeedback().record({ kind: 'runtime', domain: 'farm', category: 'runtime_error',
     operation: 'mall_purchase', failurePhase }); } catch { /* Diagnostic failure cannot alter trade ownership or retry semantics. */ }
@@ -245,18 +134,12 @@ async function guardedMallPurchase(request) {
     const list = await mall.getMallGoodsList(1);
     failurePhase = 'preflight';
     if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
-    const live = list.find(row => decimalOf(row.goods_id) === goodsId);
-    const entry = live && mall.buildMallGoodsPanelEntry(live, 0);
+    const offers = list.filter(row => decimalOf(row.goods_id) === goodsId);
+    const entry = offers.length === 1 && mall.buildMallGoodsPanelEntry(offers[0], 0);
     if (!entry || !entry.catalogMapped || !entry.enabled || entry.expired || entry.invalidReason) throw fail('商品已变化、资格未知或不可购买，请刷新', 'COMMERCE_STALE');
     if (entry.quoteFingerprint !== request.quoteFingerprint) throw fail('价格、奖励或限购已变化，请重新确认', 'COMMERCE_QUOTE_CHANGED');
-    const unlimited = !entry.limit.present && live.is_limited !== true && entry.catalogRestricted === null;
-    if (!unlimited && (!entry.limit.present || !entry.limit.limitCountDec || BigInt(entry.limit.limitCountDec) <= 0n)) throw fail('限购余量未知', 'COMMERCE_LIMIT');
-    if (!unlimited && BigInt(entry.limit.limitCountDec) - BigInt(entry.limit.boughtNumDec) < BigInt(count)) throw fail('剩余限购数量不足', 'COMMERCE_LIMIT');
-    if (!entry.isFree) requireAffordable(entry.price.currencyId, entry.price.amountDec, count);
     failurePhase = 'write_pending';
-    return await guardedWrite(owner, [`mall:${goodsId}`], { goodsId, count, quote: entry.quoteFingerprint }, request.operationId,
-      () => mall.purchaseMallGoods(goodsId, count), reply => decimalOf(reply?.goods_id) === goodsId && decimalOf(reply?.count) === count,
-      () => { mall.invalidateMallPanelCatalog(); require('./warehouse').invalidatePanelBagCache(); });
+    return await mall.placeMallOrder(owner, entry, count, request.operationId);
     } catch (error) {
       recordMallFailure(error?.code === 'COMMERCE_UNKNOWN' ? 'write_reply_unknown' : error?.code === 'COMMERCE_REJECTED' ? 'server_rejected' : failurePhase);
       throw error;
@@ -271,7 +154,11 @@ async function guardedShopPurchase(request) {
   return exclusive(async () => {
     const farm = require('./farm-api');
     let goods;
-    if (kind === 'decoration') {
+    let illustrated;
+    if (request.illustrated) {
+      illustrated = getIllustratedPurchaseGoods(request, goodsId, count);
+      goods = illustrated.goods;
+    } else if (kind === 'decoration') {
       if (![2130, 2131].includes(Number(goodsId))) throw fail('商品未下发', 'COMMERCE_STALE');
       const item = require('../config/gameConfig').getItemById(Number(goodsId));
       goods = { id: goodsId, item_id: goodsId, item_count: 1, price: item?.price, limit_count: 0, bought_num: 0, unlocked: true, conds: [] };
@@ -283,21 +170,49 @@ async function guardedShopPurchase(request) {
     if (!goods || goods.unlocked !== true) throw fail('商品未解锁或已下架', 'COMMERCE_STALE');
     const info = require('../config/gameConfig').getItemById(Number(goods.item_id));
     if (kind === 'seed' && Number(info?.type) !== 5 || kind === 'pet' && ![90011, 90002, 90003].includes(Number(goods.item_id))) throw fail('商品类型与当前商店不匹配', 'COMMERCE_STALE');
-    let level = 0;
-    for (const cond of goods.conds || []) {
-      if (Number(cond.type) !== 1 || !decimalOf(cond.param)) throw fail('购买条件尚未核实', 'COMMERCE_COND');
-      level = Math.max(level, Number(cond.param));
-    }
+    const level = shopRequiredLevel(goods);
     const fields = shopPanelFields(goods, kind, level);
     if (!fields.quoteKnown || fields.quoteFingerprint !== request.quoteFingerprint) throw fail('商品价格、数量或条件已变化，请刷新', 'COMMERCE_QUOTE_CHANGED');
-    if (level > Number(require('../utils/network').getUserState()?.level || 0)) throw fail('等级不足', 'COMMERCE_COND');
+    if (Math.max(level, illustrated?.requiredLevel || 0) > Number(require('../utils/network').getUserState()?.level || 0)) throw fail('等级不足', 'COMMERCE_COND');
     if (BigInt(fields.limitCountDec) > 0n && BigInt(fields.limitCountDec) - BigInt(fields.boughtNumDec) < BigInt(count)) throw fail('剩余限购数量不足', 'COMMERCE_LIMIT');
     requireAffordable(fields.currencyId, fields.priceDec, count);
     const expected = BigInt(fields.itemCountDec) * BigInt(count);
-    return guardedWrite(owner, [`shop:${kind}:${goodsId}`], { kind, goodsId, count, quote: fields.quoteFingerprint }, request.operationId,
-      () => farm.buyGoods(goodsId, count, fields.priceDec), reply => Array.isArray(reply?.get_items)
-        && reply.get_items.some(row => decimalOf(row.id) === decimalOf(goods.item_id) && decimalOf(row.count) !== '' && BigInt(decimalOf(row.count)) === expected),
-      () => require('./warehouse').invalidatePanelBagCache());
+    const payload = { kind, goodsId, count, quote: fields.quoteFingerprint,
+      ...(illustrated ? { deliveryId: request.operationId } : {}) };
+    return guardedWrite(owner, [`shop:${kind}:${goodsId}`], payload, request.operationId,
+      () => farm.buyGoods(goodsId, count, fields.priceDec), reply => {
+        if (!Array.isArray(reply?.get_items) || illustrated && !owner.valid()) return false;
+        const matches = reply.get_items.filter(row => decimalOf(row.id) === decimalOf(goods.item_id));
+        return (!illustrated || reply.get_items.length === 1) && matches.some(row => decimalOf(row.count) === String(expected));
+      }, () => {
+        if (kind === 'seed') {
+          invalidateSeedPurchaseQuotes(goodsId);
+          require('./mall').invalidateRegularShopPanels();
+        }
+        require('./warehouse').invalidatePanelBagCache();
+      }, { staleQuote: illustrated?.used, awaitReceiptDelivery: Boolean(illustrated) });
+  });
+}
+
+async function acknowledgeIllustratedPurchase(request) {
+  const goodsId = assertPositiveInt(request.goodsId, '商品ID');
+  assertConfirmation(request);
+  const owner = ownership();
+  return exclusive(() => {
+    const journal = readJournal(owner.account);
+    const key = `shop:seed:${goodsId}`;
+    const receipt = journal.receipts.find(row => row.id === request.operationId);
+    const claim = journal.targets[key];
+    const expected = digest({ kind: 'seed', goodsId, count: '1', quote: request.quoteFingerprint, deliveryId: request.operationId });
+    const recordedReceipt = receipt?.digest === expected || claim?.receiptId === request.operationId;
+    if (!owner.valid() || !recordedReceipt || claim && (claim.status !== 'declared' || claim.digest !== expected)) {
+      throw fail('无法确认购买回执已交付，请刷新后核对', 'COMMERCE_PENDING');
+    }
+    if (claim) {
+      delete journal.targets[key];
+      writeJournal(owner.account, journal);
+    }
+    return { delivered: true };
   });
 }
 async function guardedBagSale(request) {
@@ -312,13 +227,22 @@ async function guardedBagSale(request) {
     const warehouse = require('./warehouse');
     const bag = await warehouse.getBag();
     if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
+    const journal = readJournal(owner.account);
     const stacks = warehouse.getBagItems(bag);
+    const before = new Map();
     for (const item of items) {
-      const quote = bagItemQuote(item.id, stacks);
+      const quote = bagItemQuote(item.id, stacks, journal.saleReviews?.[item.id]);
       if (!quote.sellable || !quote.price || !quote.priceId || BigInt(quote.price) <= 0n) throw fail('该物品不具备已确认的出售资格', 'COMMERCE_NOT_SELLABLE');
-      if (request.quotes?.[item.id] !== digest(quote)) throw fail('背包库存或售价已变化，请重新确认', 'COMMERCE_QUOTE_CHANGED');
+      if (request.quotes?.[item.id] !== digest(quote)) {
+        warehouse.invalidatePanelBagCache();
+        throw fail('背包库存或售价已变化，请重新确认', 'COMMERCE_QUOTE_CHANGED');
+      }
       const matches = quote.stacks.filter(row => row.uid === item.uid);
-      if (matches.length !== 1 || matches[0].locked || !matches[0].count || BigInt(matches[0].count) < BigInt(item.count)) throw fail('堆栈已变化、锁定或数量不足', 'COMMERCE_STALE');
+      if (matches.length !== 1 || matches[0].locked || !matches[0].count || BigInt(matches[0].count) < BigInt(item.count)) {
+        warehouse.invalidatePanelBagCache();
+        throw fail('所选果实已锁定、数量不足或堆栈已变化，请刷新背包', 'COMMERCE_STALE');
+      }
+      before.set(bagTarget(item), matches[0].count);
     }
     const groups = [];
     for (const item of items) {
@@ -327,14 +251,13 @@ async function guardedBagSale(request) {
       group.push(item);
     }
     if (groups.length > 1 && request.explicitBatch !== true) throw fail('跨堆栈出售须明确确认', 'COMMERCE_ARGS');
-    const journal = readJournal(owner.account);
     for (const group of groups) {
       const quotes = Object.fromEntries(group.map(row => [row.id, request.quotes[row.id]]));
       const basis = digest(quotes);
       if (group.some(row => {
         const old = journal.targets[bagTarget(row)];
         return old && (old.status !== 'rejected' || old.basis === basis);
-      })) throw fail('所选堆栈有暂停或未确认交易，已取消整批提交', 'COMMERCE_PENDING');
+      })) throw fail('所选果实有一笔交易待核对，请刷新背包，点击该果实的「核对出售记录」', 'COMMERCE_PENDING');
     }
     const replies = [];
     const invalidate = () => {
@@ -346,10 +269,10 @@ async function guardedBagSale(request) {
       const quotes = Object.fromEntries(group.map(row => [row.id, request.quotes[row.id]]));
       const reply = await guardedWrite(owner, group.map(bagTarget), { items: group, quotes }, `${request.operationId}_${index}`,
         () => warehouse.sellItems(group, send => {
-          if (!owner.valid()) throw fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER');
+          if (!owner.valid()) throw Object.assign(fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER'), { isLocalRequestRejection: true });
           return send();
         }),
-        result => confirmsBagSale(result, group), invalidate);
+        result => verifyBagSale(result, group, before, owner, warehouse.getBag), invalidate, { manualBagSale: true });
       if (owner.valid() && reply?.replayed !== true) {
         const total = group.reduce((sum, item) => sum + BigInt(item.count), 0n);
         if (total <= BigInt(Number.MAX_SAFE_INTEGER)) require('./stats').recordOperation('sell', Number(total));
@@ -359,140 +282,20 @@ async function guardedBagSale(request) {
     return replies.length === 1 ? replies[0] : replies;
   });
 }
-async function withAutomaticBagSale(task) {
-  const owner = ownership();
-  return exclusive(() => task({
-    valid: owner.valid,
-    plan(stacks, lockedTargets, observedTargets, batchSize) {
-      if (!owner.valid()) return [];
-      const journal = readJournal(owner.account);
-      const { targets } = journal;
-      let updated = false;
-      let lastLockAt = 0;
-      for (const [key, claim] of Object.entries(targets)) {
-        if (!claim.autoSaleLock) continue;
-        lastLockAt = Math.max(lastLockAt, claim.at);
-        if (observedTargets && !observedTargets.has(key)) {
-          delete targets[key];
-          updated = true;
-        }
-      }
-      for (const key of lockedTargets) {
-        if (targets[key]?.autoSaleLock !== 'explicit_open') continue;
-        targets[key].autoSaleLock = 'single';
-        updated = true;
-      }
-      if (updated) writeJournal(owner.account, journal);
-      const available = Math.min(batchSize, MAX_JOURNAL_TARGETS - Object.keys(targets).length);
-      const batches = [];
-      const batchIds = new Set();
-      let batch = [];
-      let deferredStack;
-      for (const stack of stacks) {
-        const claim = targets[bagTarget(stack)];
-        if (claim) {
-          // A mixed rejection identifies no individual lock. Sell at most one
-          // of its fresh stacks on a later trigger, after the latest lock reply.
-          if (claim.autoSaleLock === 'mixed') {
-            if (!deferredStack && Date.now() >= lastLockAt + AUTO_SALE_LOCK_COOLDOWN_MS) deferredStack = stack;
-            continue;
-          }
-          if (!deferredStack && claim.autoSaleLock === 'single' && stack.explicitlyOpen) deferredStack = stack;
-          continue;
-        }
-        if (available === 0) continue;
-        // A Sell reply may omit the UID. A single stack per ID keeps its
-        // acknowledgement unambiguous.
-        if (batch.length === available || batchIds.has(stack.id)) {
-          batches.push(batch);
-          batch = [];
-          batchIds.clear();
-        }
-        batch.push(stack);
-        batchIds.add(stack.id);
-      }
-      if (batch.length) batches.push(batch);
-      if (deferredStack) batches.push([deferredStack]);
-      return batches.slice(0, Math.ceil(stacks.length / batchSize));
-    },
-    sell(stacks, send, invalidate) {
-      if (!owner.valid()) throw fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER');
-      const group = stacks.map(({ id, uid, count }) => ({ id, uid, count }));
-      return guardedWrite(owner, group.map(bagTarget), { items: group }, crypto.randomUUID(),
-        send, result => confirmsBagSale(result, group), invalidate,
-        { automaticSale: true, explicitlyOpen: stacks[0].explicitlyOpen });
-    },
-  }));
+
+// Keep the public entry point for older callers while sharing one transaction ledger.
+function withAutomaticBagSale(task) {
+  return require('./bag-sale').withAutomaticBagSale(task, () => require('./warehouse').getBag());
 }
-// Feeding shares the existing durable declaration, mutex and connection ownership.
-async function guardedDogFeeding(request, options = {}) {
-  assertConfirmation(request);
-  const itemId = Number(assertPositiveInt(request.itemId, '狗粮', 90006));
-  if (![90004, 90005, 90006].includes(itemId)) throw fail('请选择现有狗粮', 'COMMERCE_ARGS');
-  if (request.count !== 1) throw fail('本地每次投喂 1 份', 'COMMERCE_ARGS');
-  const owner = ownership();
-  const allowed = () => options.automatic !== true || (require('../models/store').getAutomation().dog_auto_feed === true
-    && require('../models/store').getPauseRemainMs() <= 0 && !require('./own-quiet-priority').isActive());
-  return exclusive(async () => {
-    if (!allowed()) throw fail('自动喂狗已暂停', 'COMMERCE_OWNER');
-    const panel = require('./game-panel-readonly');
-    const before = await panel.getDogReadPanel();
-    if (!allowed()) throw fail('自动喂狗已暂停', 'COMMERCE_OWNER');
-    if (options.automatic === true && before.protectionKnown && before.protectionSeconds >= 6 * 3600)
-      return { skipped: true, reason: 'protection_sufficient' };
-    const food = before.foods.find(row => row.id === itemId);
-    if (!before.feedingEnabled || !food?.canFeed || food.quoteFingerprint !== request.quoteFingerprint)
-      throw fail('狗粮、容量或守卫犬状态已变化，请刷新后确认', 'COMMERCE_STALE');
-    const payload = { itemId, count: 1, quote: request.quoteFingerprint };
-    const reply = await guardedWrite(owner, ['bag:dog-feed'], payload, request.operationId, async () => {
-      if (!allowed()) throw fail('自动喂狗已暂停', 'COMMERCE_OWNER');
-      const { types } = require('../utils/proto');
-      const { body } = await require('../utils/network').sendMsgAsync('gamepb.dogpb.DogService', 'AddFood',
-        types.AddFoodRequest.encode({ item_id: itemId, count: 1 }).finish());
-      if (!owner.valid()) throw fail('投喂后连接已变化，结果需核对', 'COMMERCE_OWNER');
-      const raw = types.AddFoodReply.decode(body);
-      const remaining = Number(raw.protect_time);
-      const after = await panel.getDogReadPanel();
-      if (!owner.valid()) throw fail('对账期间连接已变化，结果需核对', 'COMMERCE_OWNER');
-      const elapsed = Math.ceil(Math.max(0, after.fetchedAt - before.fetchedAt) / 1000) + 2;
-      const expected = before.protectionSeconds + food.durationSeconds;
-      const afterFood = after.foods.find(row => row.id === itemId);
-      const confirmed = after.feedingEnabled && after.currentDogId === before.currentDogId
-        && after.capacitySeconds === before.capacitySeconds && afterFood
-        && BigInt(afterFood.countDec) === BigInt(food.countDec) - 1n
-        && Number.isSafeInteger(remaining) && remaining <= before.capacitySeconds
-        && remaining >= expected - elapsed && remaining <= expected + 2
-        && after.protectionSeconds >= remaining - elapsed && after.protectionSeconds <= remaining + 2;
-      return { confirmed, remainingSeconds: remaining, itemId, count: 1, state: after };
-    }, result => result.confirmed === true, () => {
-      require('./warehouse').invalidatePanelBagCache(); require('./dog-skill-gifts').invalidatePanelDogInfoCache();
-    });
-    if (!reply.replayed && owner.valid()) require('../utils/utils').log('守卫犬', '已投喂 1 份狗粮，库存与护卫时长已核对', {
-      module: 'activity', event: 'activity_confirmed', action: 'dog_feed', count: 1, result: 'ok',
-    });
-    return reply;
-  });
-}
-let nextDogAutoAt = 0;
-async function runDogAutoFeeding() {
-  const store = require('../models/store');
-  if (store.getAutomation().dog_auto_feed !== true || store.getPauseRemainMs() > 0 || Date.now() < nextDogAutoAt
-    || active || require('./own-quiet-priority').isActive()) return;
-  nextDogAutoAt = Date.now() + (12 + Math.random() * 3) * 60000;
-  const state = await require('./game-panel-readonly').getDogReadPanel();
-  if (!state.feedingEnabled || state.protectionSeconds >= 6 * 3600) return;
-  const food = state.foods.filter(row => row.canFeed).sort((a, b) => a.durationSeconds - b.durationSeconds)[0];
-  if (!food) return;
-  return guardedDogFeeding({ itemId: food.id, count: 1, quoteFingerprint: food.quoteFingerprint,
-    operationId: crypto.randomUUID() }, { automatic: true });
-}
+
 if (process.env.FARM_SESSION_BUSINESS === '1') {
   const { wrapBusinessFunction } = require('./business-state');
-  runDogAutoFeeding = wrapBusinessFunction('commerce:dog-auto', runDogAutoFeeding); // eslint-disable-line no-func-assign
-  guardedDogFeeding = wrapBusinessFunction('commerce:dog', guardedDogFeeding); // eslint-disable-line no-func-assign
   guardedMallPurchase = wrapBusinessFunction('commerce:mall', guardedMallPurchase); // eslint-disable-line no-func-assign
   guardedShopPurchase = wrapBusinessFunction('commerce:shop', guardedShopPurchase); // eslint-disable-line no-func-assign
+  acknowledgeIllustratedPurchase = wrapBusinessFunction('commerce:illustrated-delivery', acknowledgeIllustratedPurchase); // eslint-disable-line no-func-assign
+  reviewBagSale = wrapBusinessFunction('commerce:review-sale', reviewBagSale); // eslint-disable-line no-func-assign
   guardedBagSale = wrapBusinessFunction('commerce:sale', guardedBagSale); // eslint-disable-line no-func-assign
 }
-module.exports = { runDogAutoFeeding, guardedDogFeeding, guardedMallPurchase, guardedShopPurchase, guardedBagSale, withAutomaticBagSale, decimalOf, assertPositiveInt,
-  quoteFingerprint, shopGoodsQuote, shopPanelFields, bagItemQuote, bagSaleQuote, walletBalance, commerceAccountKey, ownership, MAX_COUNT_PER_ORDER };
+module.exports = { exclusive, safeTarget, writeCommerceRecord, bagSalePanelState, saleHolds, reviewBagSale, runDogAutoFeeding, getDogAutoFeedingAt, guardedDogFeeding, guardedMallPurchase, guardedShopPurchase, guardedBagSale, withAutomaticBagSale, decimalOf, assertPositiveInt,
+  quoteFingerprint, shopGoodsQuote, shopPanelFields, shopRequiredLevel, readIllustratedPurchaseSnapshot, acknowledgeIllustratedPurchase,
+  getSaleQualification, bagItemQuote, bagSaleQuote, walletBalance, commerceAccountKey, ownership, MAX_COUNT_PER_ORDER };

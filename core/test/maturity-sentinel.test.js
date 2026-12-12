@@ -68,7 +68,7 @@ test('steal tick protects own crops before entering any friend farm', () => {
   const end = src.indexOf('// ==================== 统一调度器', start);
   const body = src.slice(start, end);
   const own = body.indexOf('await runOwnHarvestStrike()');
-  const friend = body.indexOf('await checkFriends({ onlySteal: true })');
+  const friend = body.indexOf('await checkFriends({ onlySteal: true');
   assert.ok(own >= 0, 'own harvest strike exists in steal tick');
   assert.ok(friend > own, 'friend stealing starts only after own harvest');
 });
@@ -168,10 +168,17 @@ test('unified scheduler has no global breaker branch that postpones all work', (
 });
 
 test('a successful friend visit clears only that friend cached due clock', () => {
-  assert.match(friendSrc, /const friendSummaryDueByGid = new Map\(\)/);
-  assert.match(friendSrc, /friendSummaryDueByGid\.delete\(id\)/);
+  const { createFriendSummarySchedule } = require('../src/services/friend-summary-schedule');
+  const schedule = createFriendSummarySchedule();
+  const now = Date.now();
+  schedule.update([{ gid: 20, plant: { stealPlantNum: 1 } }, { gid: 21, plant: { ripeTimeSec: 12 } }],
+    { now, myGid: 1, blacklist: new Set() });
+  assert.equal(schedule.nearest(now), now);
+  schedule.visit(20, { entered: true, stealSettled: true }, now, 300000);
+  assert.equal(schedule.nearest(now), now + 12000);
+  assert.deepEqual(schedule.entries().map(row => row.gid), [21]);
+  assert.equal(schedule.nearest(now + 102001), 0);
   assert.match(friendSrc, /applyStealVisitResult\(target\.gid, result(?:, Date\.now\(\), \{ lifecycleSeq: (?:seq|roundSeq|visitSeq) \})?\)/);
-  assert.match(friendSrc, /cachedDueWithinGrace\(dueAt, now, STEAL_OVERDUE_GRACE_MS\)/);
 });
 
 test('already-read ordinary friend lands join the steal clock and arm direct PREARM near maturity', () => {
@@ -185,7 +192,11 @@ test('already-read ordinary friend lands join the steal clock and arm direct PRE
 test('enter success with Harvest failure keeps the bounded mature retry', () => {
   assert.match(friendVisitSrc, /retryNeeded: stealAttemptFailed/);
   assert.match(friendSrc, /if \(result\.retryNeeded === true\)/);
-  assert.match(friendSrc, /friendSummaryDueByGid\.set\(id, visitedAt\)/);
+  const schedule = require('../src/services/friend-summary-schedule').createFriendSummarySchedule();
+  const now = Date.now();
+  schedule.visit(20, { entered: true, retryNeeded: true }, now, 0);
+  assert.equal(schedule.nearest(now + 90000), now);
+  assert.equal(schedule.nearest(now + 90001), 0);
 });
 
 test('persisted daily routines cannot enter or postpone the own maturity guard', () => {
@@ -201,7 +212,7 @@ test('friend due stealing retains the 80-300ms wake cap and onlySteal path', () 
   assert.match(src, /matureInMs \+ randInt\(80, 300\)/);
   const start = src.indexOf('async function runStealTick');
   const end = src.indexOf('// ==================== 统一调度器', start);
-  assert.match(src.slice(start, end), /await checkFriends\(\{ onlySteal: true \}\)/);
+  assert.match(src.slice(start, end), /await checkFriends\(\{ onlySteal: true\b/);
 });
 
 test('known steal maturity waits for its deadline while PREARM remains independent', () => {
@@ -227,15 +238,15 @@ test('no dedicated fertilizer summary floor remains', () => {
   assert.doesNotMatch(src, /const PRIORITY_SUMMARY_FLOOR/);
 });
 
-test('unknown friend maturity uses only a five-to-eight-minute rediscovery fallback', () => {
-  assert.match(src, /STEAL_REDISCOVERY_MIN_MS = 5 \* 60_000/);
-  assert.match(src, /STEAL_REDISCOVERY_MAX_MS = 8 \* 60_000/);
-  const start = src.indexOf('function stealRediscoveryDelayMs');
-  const end = src.indexOf('function idleMaxSleepMs', start);
-  assert.match(
-    src.slice(start, end),
-    /gaussianInt\(STEAL_REDISCOVERY_MIN_MS, STEAL_REDISCOVERY_MAX_MS\)/
-  );
+test('unknown maturity defaults to a fresh five-to-eight-minute draw and can use one specified minute', () => {
+  const { stealRediscoveryDelayMs } = require('../src/utils/behavior');
+  assert.equal(stealRediscoveryDelayMs(min => min), 300000);
+  assert.equal(stealRediscoveryDelayMs((_min, max) => max), 480000);
+  assert.equal(stealRediscoveryDelayMs(() => assert.fail('fixed discovery must not draw jitter'), 1), 60000);
+  for (const unset of [undefined, null, '', 0, -1, 0.5, true, 'invalid'])
+    assert.equal(stealRediscoveryDelayMs(min => min, unset), 300000);
+  const delay = stealRediscoveryDelayMs();
+  assert.ok(delay >= 300000 && delay <= 480000);
 });
 
 test('the steal dashboard clock does not masquerade own-crop maturity as friend maturity', () => {
@@ -248,12 +259,17 @@ test('the steal dashboard clock does not masquerade own-crop maturity as friend 
 });
 
 test('dashboard exposes the next real steal check separately from known maturity', () => {
-  const start = src.indexOf('const stealDue = resolveStealDueAt(now)');
-  const end = src.indexOf('const slowdownNow', start);
-  const body = src.slice(start, end);
-  assert.match(body, /const stealKnownRemainSec = stealDue > now/);
-  assert.match(body, /const stealCheckAt = nextScheduledStealAt\(\)/);
-  assert.match(body, /const stealRemainSec = !stealPending && stealCheckAt > now/);
+  const status = src.slice(src.indexOf('function nextCheckStatus('), src.indexOf('function onRanchScheduleChanged'));
+  const render = vm.runInNewContext(`${status}
+nextCheckStatus`);
+  const checks = { farmAt: 33000, helpAt: 411000, stealAt: 267000, knownStealAt: 3601000, stealEnabled: true };
+  const normal = render(1000, checks, 0);
+  assert.deepEqual([normal.farmRemainSec, normal.helpRemainSec, normal.stealRemainSec, normal.stealKnownRemainSec], [32, 410, 266, 3600]);
+  const retry = render(1000, { ...checks, knownStealAt: 500 }, 300000);
+  assert.deepEqual([retry.stealPending, retry.stealRemainSec, retry.stealRetryRemainSec], [true, 0, 300]);
+  const sync = src.slice(src.indexOf('function syncStatus()'), src.indexOf('stats.automation = getAutomation()', src.indexOf('function syncStatus()')));
+  assert.match(sync, /sharedCheckTimes\(now,/);
+  assert.match(sync, /stats\.nextChecks = nextCheckStatus\(/);
 });
 
 test('existing manual and detail friend entries feed clocks and immediately re-arm scheduling', () => {
@@ -274,7 +290,7 @@ test('existing manual and detail friend entries feed clocks and immediately re-a
   const apiCases = src.slice(apiStart, apiEnd);
   assert.match(apiCases, /getFriendLandsDetail/);
   assert.match(apiCases, /doFriendOperation/);
-  assert.ok((apiCases.match(/armStealWake\(\)/g) || []).length >= 4);
+  assert.ok((apiCases.match(/onFarmStealEvidence\(\)/g) || []).length >= 4);
 });
 
 test('ordinary slowdown still cannot block priority HOT or PREARM entry', () => {
@@ -424,6 +440,7 @@ function extractRevenueEntrySource() {
   take('function clearSentinel()', '// 偷菜 due 连续', 'sentinel block');
   take('function scheduleSentinelTimer(', 'async function onSentinelPreEnterTimer', 'sentinel timer bridge');
   take('async function onSentinelPreEnterTimer', '// Persistent-session data capsule.', 'sentinel pre-entry callback');
+  take('function helpExperienceCapped(', 'function nextCheckStatus(', 'shared clocks');
   take('async function runStealTick', '// ==================== 统一调度器', 'runStealTick');
   take('async function runUnifiedTick', 'function scheduleUnifiedNextTick', 'runUnifiedTick');
   return `${slices.join('\n')}\n;({ handleApiCall, runOwnHarvestStrike, runStealTick, runUnifiedTick, runSentinelStrike, armMaturitySentinel, clearSentinel })`;
@@ -489,9 +506,9 @@ test('普通面板 getFriends 在途：自己成熟收获、好友到点偷菜�
       formatIdleRemain: ms => `${Math.round(ms / 60000)}分钟`,
       lastPauseAnnounceAt: 0,
       nextFarmRunAt: Date.now() + 60_000,
-      nextHelpRunAt: Date.now() + 60_000,
+      helpRetryAt: 0, nextHelpRunAt: Date.now() + 60_000,
       STEAL_IDLE_MS: 24 * 60 * 60_000,
-      nextScheduledStealAt: () => Date.now() - 1000,
+      nextScheduledStealAt: () => Date.now() - 1000, resolveStealDueAt: () => Date.now() - 1000,
       stealIsDue: () => true,
       stealIsImminent: () => false,
       runFarmTick: async () => { throw new Error('farm tick must not run in this test'); },
@@ -509,7 +526,7 @@ test('普通面板 getFriends 在途：自己成熟收获、好友到点偷菜�
       sentinelPreEnterTimer: null, sentinelPendingPreEnter: null, sentinelEntrySeq: 0,
       getDueWatchFriends: () => [],
       __setUrgentStrikeMode: () => {},
-      getNextStealDueAtMs: () => 0,
+      hasPartialFriendStealTimes: () => false, getNextStealDueAtMs: () => 0,
       getNextWatchDueAt: () => Date.now() + 20,
       getNextWatchlistStealDueAtMs: () => 0,
       mergeDueAt,
@@ -611,4 +628,34 @@ test('own-farm nudge detection ignores replant boundaries and trusts same-crop d
   ];
   schedule = [{ landId: 1, matureAtSec: base + 21000 }, { landId: 2, matureAtSec: base + 3960 }];
   assert.equal(farm.noteOwnFarmNudgeForTests(lands, base + 21000 - 60, schedule), true, '同茬墙钟前移+施肥次数下降必须报');
+});
+
+test('normal farm work holding the maturity guard defers silently, only a real error is logged', async () => {
+  const strike = src.slice(src.indexOf('async function runOwnHarvestStrike'), src.indexOf('// ==================== 好友成熟哨兵'));
+  const calls = [];
+  let due = 123;
+  let next = 123;
+  let code = 'OWN_FARM_BUSY';
+  const context = {
+    ownHarvestStrikeRunning: false, ownHarvestDueAt: () => due, getAutomation: () => ({ farm: true, harvest: true }),
+    loginReady: true, getWs: () => ({ readyState: 1 }), friendSyncPaused: false,
+    ownHarvestRetryAttempt: 0, lastOwnHarvestFailureLogAt: 0,
+    armOwnHarvestGuard: () => calls.push('arm'), scheduleOwnHarvestRetry: () => calls.push('retry'),
+    log: (module, text) => calls.push(text),
+    harvestOwnAtMaturity: async () => {
+      due = next;
+      throw Object.assign(new Error('synthetic'), { code });
+    },
+  };
+  const run = vm.runInNewContext(`${strike}\nrunOwnHarvestStrike`, context);
+  await run();
+  next = 456;
+  await run();
+  assert.deepEqual(calls, ['retry', 'arm']);
+  assert.equal(context.lastOwnHarvestFailureLogAt, 0);
+  code = 'FAILED';
+  await run();
+  assert.match(calls[2], /失败.*synthetic/);
+  assert.equal(calls[3], 'retry');
+  assert.equal(context.ownHarvestStrikeRunning, false);
 });

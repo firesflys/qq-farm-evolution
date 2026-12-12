@@ -203,10 +203,10 @@ function createRuntimeEngine(options = {}) {
         scheduleAccountRefresh: autoCodeRefresh.scheduleAccount,
         stopAccountRefresh: autoCodeRefresh.stopAccount,
         refreshAccountCode: autoCodeRefresh.refreshAccountCode,
-        updateSystemClientVersion: (clientVersion) => {
+        updateSystemClientVersion: (clientVersion, platform) => {
             const value = String(clientVersion || '').trim();
             const current = store.getSystemConfig() || store.DEFAULT_SYSTEM_CONFIG || {};
-            if (!value || current.clientVersion === value) return false;
+            if (!value || current.clientVersion === value || (platform && platform !== (current.platform || 'qq'))) return false;
             const saved = store.setSystemConfig({ ...current, clientVersion: value });
             if (saved) updateRuntimeConfig(saved);
             return !!saved;
@@ -253,7 +253,7 @@ function createRuntimeEngine(options = {}) {
 
     const wxRestart = createWxRestartCoordinator({
         getAccounts: store.getAccounts, isAutoLogin: store.isAccountAutoLogin,
-        workers, autoCodeRefresh,
+        workers, autoCodeRefresh, runtimeMode,
         preparePersistentSessions: runtimeMode === 'persistent' ? request => require('./session-update').collectSessionProofs(
             require('../config/runtime-paths').getDataDir(), { barrier: { nonce: request.nonce,
                 blockedPid: request.oldPid, blockedStarttime: request.oldStartTicks }, guard: request.guard }) : undefined,
@@ -388,6 +388,8 @@ function createRuntimeEngine(options = {}) {
         delete processRef.env.FARM_WX_RESTART_TARGET_COMMIT;
         delete processRef.env.FARM_WX_RESTART_NONCE;
         const preparedIds = new Set(preparedCodes.keys());
+        if (preparedIds.size) require('../services/wx-restart-ready').observeRestartReadiness(
+            handoffFile, [...preparedIds], workers);
         const preservedIds = new Set();
         for (const account of store.getAccounts().accounts || []) {
             if (!store.isAccountAutoLogin(account)) continue;

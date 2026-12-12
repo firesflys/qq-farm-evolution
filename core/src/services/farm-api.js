@@ -87,16 +87,121 @@ async function getAllLands() {
   return reply;
 }
 
+function sameHarvestBinding(accountId, gid, selection) {
+  const current = require('../models/store').getHarvestLink(accountId);
+  return String(getUserState().gid) === gid
+    && (current.linkId || null) === (selection.linkId || null)
+    && (current.mainAccountId || null) === (selection.mainAccountId || null);
+}
+
+function noLinkedHarvest() {
+  return { land: [], items: [], linkedHarvestLandIds: [] };
+}
+
+async function verifyHarvestedLands(reply, selection) {
+  const { cropStamp } = require('./linked-harvest');
+  const { PlantPhase } = require('../config/config');
+  const { getCurrentPhase } = require('./plant-phase');
+  const wanted = new Set(selection.ids);
+  const confirmed = new Map();
+
+  function readLands(lands, fullSnapshot) {
+    for (const land of lands || []) {
+      const id = Number(land.id);
+      if (!wanted.has(id) || confirmed.has(id) || !selection.crops?.[id]) continue;
+      const plant = land.plant;
+      if (!plant) {
+        // An incremental reply can omit the plant even when the land is still occupied.
+        if (fullSnapshot && land.unlocked && !Number(land.master_land_id)) confirmed.set(id, land);
+        continue;
+      }
+      const phase = getCurrentPhase(plant.phases, false, '', plant.id)?.phase;
+      if (phase === PlantPhase.DEAD) {
+        confirmed.set(id, land);
+        continue;
+      }
+      if (!cropStamp(plant) || !(phase >= PlantPhase.SEED && phase <= PlantPhase.MATURE)) continue;
+      const [previousPlant, previousSeason, previousStart] = selection.crops[id].split('/');
+      const changedCrop = String(plant.id) !== previousPlant;
+      const changedSeason = Number(plant.season) > 0 && Number(previousSeason) > 0 && String(plant.season) !== previousSeason;
+      // A timestamp update alone is inconclusive if the same crop and season are still mature.
+      const startedGrowing = phase < PlantPhase.MATURE && String(plant.phases[0].begin_time) !== previousStart;
+      if (changedCrop || changedSeason || startedGrowing) confirmed.set(id, land);
+    }
+  }
+
+  readLands(reply.land, false);
+  if (confirmed.size < wanted.size) {
+    // Keep the proof already returned by Harvest if the follow-up read is unavailable.
+    const snapshot = await getAllLands().catch(() => null);
+    readLands(snapshot?.lands, true);
+  }
+  const confirmedIds = selection.ids.filter(id => confirmed.has(id));
+  reply.land = confirmedIds.map(id => confirmed.get(id));
+  return confirmedIds;
+}
+
 /** 一键收获 */
-async function harvest(landIds, { all = true } = {}) {
+async function harvest(landIds, { all = true, exactCrop, checkCurrent, beforeDispatch } = {}) {
   const userState = getUserState();
+  const gid = String(userState.gid);
+  const accountId = process.env.FARM_ACCOUNT_ID;
+  const { linkedHarvest } = require('./linked-harvest');
+  let selection = { ids: landIds, linked: false };
+  let sendOptions;
+  if (accountId) {
+    const { PlantPhase } = require('../config/config');
+    const { getCurrentPhase } = require('./plant-phase');
+    const supportsGuard = require('../runtime/linked-account-wire').supportsLinkedHarvestGuard();
+    if (!supportsGuard && require('../models/store').getHarvestLink(accountId).mainAccountId) return noLinkedHarvest();
+    const readForSelection = checkCurrent ? async () => {
+      const snapshot = await getAllLands();
+      checkCurrent();
+      return snapshot;
+    } : getAllLands;
+    selection = await linkedHarvest.select(accountId, userState.gid, landIds, readForSelection,
+      plant => getCurrentPhase(plant.phases, false, '', plant.id)?.phase === PlantPhase.MATURE,
+      require('../utils/utils').log);
+    if (exactCrop && selection.linked && selection.ids.length && selection.crops?.[landIds[0]] !== exactCrop) {
+      return { land: [], items: [], exactHarvestLandIds: [], cropChanged: true };
+    }
+    // A selection based on an earlier binding cannot dispatch a write.
+    if (!sameHarvestBinding(accountId, gid, selection) || (selection.linked && (!supportsGuard || !selection.ids.length))) {
+      return noLinkedHarvest();
+    }
+    if (supportsGuard) {
+      sendOptions = { linkedHarvestGuard: { role: 'owner', smallId: accountId,
+        linkId: selection.linkId || null, mainId: selection.mainAccountId || null, gameGid: gid } };
+    }
+  }
   const payload = types.HarvestRequest.encode(types.HarvestRequest.create({
-    land_ids: landIds,
+    land_ids: selection.ids,
     host_gid: toLong(userState.gid),
-    is_all: all
+    is_all: selection.linked || exactCrop ? false : all
   })).finish();
-  const { body } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Harvest', payload);
-  return types.HarvestReply.decode(body);
+  if (beforeDispatch) {
+    await beforeDispatch();
+    if (accountId && !sameHarvestBinding(accountId, gid, selection)) return noLinkedHarvest();
+  }
+  let reply;
+  try {
+    const { body } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Harvest', payload, undefined, sendOptions);
+    reply = types.HarvestReply.decode(body);
+  } catch (err) {
+    if (selection.linked) err.linkedHarvestAttemptedLandIds = selection.ids;
+    throw err;
+  }
+  if (!selection.linked && !exactCrop) return reply;
+  if (accountId && !sameHarvestBinding(accountId, gid, selection)) return noLinkedHarvest();
+  const confirmedIds = await verifyHarvestedLands(reply, selection.linked ? selection
+    : { ids: selection.ids, crops: { [landIds[0]]: exactCrop } });
+  if (accountId && !sameHarvestBinding(accountId, gid, selection)) return noLinkedHarvest();
+  if (selection.linked) {
+    reply.linkedHarvestLandIds = confirmedIds;
+    if (exactCrop) reply.linkedHarvestAttemptedLandIds = selection.ids;
+    linkedHarvest.clearConfirmed(confirmedIds);
+  } else reply.exactHarvestLandIds = confirmedIds;
+  return reply;
 }
 
 /** 浇水 */
@@ -133,11 +238,7 @@ async function fertilize(landIds, fertilizerId = NORMAL_FERTILIZER_ID) {
   let successCount = 0;
   for (const landId of landIds) {
     try {
-      const payload = types.FertilizeRequest.encode(types.FertilizeRequest.create({
-        land_ids: [toLong(landId)],
-        fertilizer_id: toLong(fertilizerId)
-      })).finish();
-      await sendMsgAsync('gamepb.plantpb.PlantService', 'Fertilize', payload);
+      await sendFertilizerRequest(landId, fertilizerId);
       successCount++;
     } catch {
       break;
@@ -148,6 +249,19 @@ async function fertilize(landIds, fertilizerId = NORMAL_FERTILIZER_ID) {
     }
   }
   return successCount;
+}
+
+function sendFertilizerRequest(landId, fertilizerId) {
+  const payload = types.FertilizeRequest.encode(types.FertilizeRequest.create({
+    land_ids: [toLong(landId)],
+    fertilizer_id: toLong(fertilizerId)
+  })).finish();
+  return sendMsgAsync('gamepb.plantpb.PlantService', 'Fertilize', payload);
+}
+
+async function fertilizeOrganicOnce(landId) {
+  const { body } = await sendFertilizerRequest(landId, ORGANIC_FERTILIZER_ID);
+  return types.FertilizeReply.decode(body);
 }
 
 /** 铲除植物 */
@@ -220,13 +334,14 @@ async function buyGoods(goodsId, num, price) {
     price: exactLong(price)
   })).finish();
   const { body } = await sendMsgAsync('gamepb.shoppb.ShopService', 'BuyGoods', payload);
-  require('./mall').invalidateRegularShopPanels();
+  require('./commerce-panels').shops.clear();
   return types.BuyGoodsReply.decode(body);
 }
 
 module.exports = {
   NORMAL_FERTILIZER_ID,
   ORGANIC_FERTILIZER_ID,
+  fertilizeOrganicOnce,
   setOperationLimitsCallback,
   getAllLands,
   harvest,

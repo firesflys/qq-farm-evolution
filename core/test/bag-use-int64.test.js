@@ -15,7 +15,8 @@ const { createDataProvider } = require('../src/runtime/data-provider');
 const { registerAdminBagRoutes } = require('../src/controllers/admin-bag-routes');
 const workerFile = path.resolve(__dirname, '../src/core/worker.js');
 const serviceFile = path.resolve(__dirname, '../src/services/warehouse.js');
-const bytes = [workerFile, serviceFile].map(file => [file, fs.readFileSync(file)]);
+const readerFile = path.resolve(__dirname, '../src/services/bag-reader.js');
+const bytes = [workerFile, serviceFile, readerFile].map(file => [file, fs.readFileSync(file)]);
 test.before(() => proto.loadProto());
 test.after(() => {
     for (const [file, content] of bytes) assert.deepEqual(fs.readFileSync(file), content);
@@ -31,11 +32,16 @@ function fixture(uid = '9007199254740993') {
         if (method === 'BatchUse') return { body: proto.types.BatchUseReply.encode({}).finish() };
         throw new Error('Unexpected synthetic transport');
     } };
-    const actual = createRequire(serviceFile); const mod = { exports: {} };
+    const actual = createRequire(serviceFile);
     const mocks = { '../utils/network': network, './own-quiet-priority': { wrapSend: value => value } };
-    vm.compileFunction(fs.readFileSync(serviceFile, 'utf8'), ['require', 'module', 'exports', 'globalThis'])(
-        name => Object.hasOwn(mocks, name) ? mocks[name] : actual(name), mod, mod.exports, { process: { env: {} } });
-    const service = mod.exports;
+    const evaluate = file => {
+        const mod = { exports: {} };
+        vm.compileFunction(fs.readFileSync(file, 'utf8'), ['require', 'module', 'exports', 'globalThis'])(
+            name => Object.hasOwn(mocks, name) ? mocks[name] : actual(name), mod, mod.exports, { process: { env: {} } });
+        return mod.exports;
+    };
+    mocks['./bag-reader'] = evaluate(readerFile);
+    const service = evaluate(serviceFile);
     const worker = fs.readFileSync(workerFile, 'utf8');
     const start = worker.indexOf('const FRIEND_PANEL_ENTRY_METHODS = new Set([');
     const end = worker.indexOf('// ==================== 每日礼包总览', start);
@@ -99,4 +105,25 @@ test('bag-use feedback computes exact reward differences across multiple stacks'
     const response = await f.use({ itemId: 20001, count: 1, uid: '9007199254740993' });
     assert.equal(response.body.ok, true);
     assert.deepEqual(response.body.data.items.map(item => ({ id: item.id, count: item.count })), [{ id: 1001, count: 1 }]);
+});
+test('牧场容器记录剩余秒数，通用使用、批量使用与出售都不能把余额当作道具数量', async () => {
+    const f = fixture();
+    f.state.bagReplies.push({ originalItems: [] });
+    for (const itemId of [7003, '7004']) {
+        const body = { itemId, count: 1, uid: 123 };
+        const denied = await f.use(body);
+        assert.equal(denied.statusCode, 422);
+        assert.equal(denied.body.code, 'BAG_BALANCE_ONLY');
+        assert.equal(f.state.bagReplies.length, 1);
+        await assert.rejects(f.service.useItem(itemId), { code: 'BAG_BALANCE_ONLY' });
+        await assert.rejects(f.service.batchUseItems([{ ...body, itemId: 80021 }, body]), { code: 'BAG_BALANCE_ONLY' });
+        await assert.rejects(f.service.sellItems([{ id: itemId, count: 1 }]), { code: 'BAG_BALANCE_ONLY' });
+    }
+    for (const itemId of [[7003], '7.003e3', '9007199254740993']) {
+        assert.equal((await f.use({ itemId, count: 1, uid: 123 })).statusCode, 400);
+    }
+    assert.equal(f.writes.length, 0);
+    await f.service.useItem(80021, 1, 123);
+    assert.equal(f.writes.length, 1);
+    assert.equal(proto.types.UseRequest.decode(f.writes[0].body).item.id.toString(), '80021');
 });

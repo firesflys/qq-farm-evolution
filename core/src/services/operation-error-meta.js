@@ -4,7 +4,7 @@
  *
  * 旧通道只回传 error 字符串：network.js 预算闸门在 WS.send 前抛出的结构化拒绝
  * （isGovernedRejection + governedReason）与调用阶段在 Worker→manager 一跳全部
- * 丢失，路由层只能统一 502。本文件只做三件事，全部白名单、零状态、零序列化
+ * 丢失，路由层只能统一 502。以下分类使用白名单、零状态、零序列化
  * 任意属性：
  * 1. 严格「本地预算零发送」拒绝校验（budget_total/budget_method，且不与
  *    business/服务端业务码/结果未知标记冲突）——只有结构上可证未交给传输层的
@@ -13,10 +13,23 @@
  *    读取/写入点附着，读 Operate 不允许标 write；
  * 3. 严格服务端业务错误校验（真布尔标记 + 非零十进制整数码）——好友预检查
  *    的兼容放行判定与诊断分类共用，不放宽到文案匹配。
+ * 4. 背包与游历只还原各自的有限错误类别。
  */
 
 const BUDGET_REASONS = new Set(['budget_total', 'budget_method', 'budget_friend']);
 const BUDGET_STAGES = new Set(['list', 'group', 'precondition', 'write']);
+
+// 只允许背包出售的已知业务错误穿过 Worker 边界。
+const BAG_SALE_STATUS = Object.freeze({
+  COMMERCE_ARGS: 400,
+  COMMERCE_OWNER: 409, COMMERCE_BUSY: 409, COMMERCE_PENDING: 409, COMMERCE_STALE: 409,
+  COMMERCE_QUOTE_CHANGED: 409, COMMERCE_PAUSED: 409, COMMERCE_REJECTED: 409, COMMERCE_UNKNOWN: 409,
+  COMMERCE_NOT_SELLABLE: 422,
+  COMMERCE_JOURNAL: 503, COMMERCE_PERSIST: 503,
+});
+function bagSaleErrorStatus(code) {
+  return typeof code === 'string' && Object.hasOwn(BAG_SALE_STATUS, code) ? BAG_SALE_STATUS[code] : null;
+}
 
 /** 严格本地预算拒绝：null = 不是（含任何冲突标记的普通/业务/未知错误）。 */
 function strictBudgetRejection(error) {
@@ -36,9 +49,45 @@ function collectOperationErrorMeta(error) {
   return BUDGET_STAGES.has(error?.milkTeaStage) ? { stage: error.milkTeaStage } : null;
 }
 
+// Only a known local precondition or a proven read refusal can be relayed.
+// Never suggest a retry for an operation whose outcome is unknown.
+const TRAVEL_ERRORS = Object.freeze({
+  COMMERCE_OWNER: [409, '账号连接已变化，请刷新行程'],
+  COMMERCE_BUSY: [409, '另一笔操作正在处理，请稍后刷新'],
+  TRAVEL_STALE: [409, '行程、行囊或账号已变化，请刷新后重新确认'],
+  TRAVEL_CURSOR: [400, '日记页码无效，请从第一页重新查看'],
+  TRAVEL_READ_LIMIT: [429, '本次查询未发出，稍后刷新即可'],
+  TRAVEL_READ_REFUSED: [409, '当前无法读取游历信息，请稍后刷新'],
+});
+
+function travelPanelError(code) {
+  if (typeof code !== 'string' || !Object.hasOwn(TRAVEL_ERRORS, code)) return null;
+  const [status, message] = TRAVEL_ERRORS[code];
+  return { status, message };
+}
+
+function collectTravelErrorMeta(method, error) {
+  if (!error || error.unknown === true || error.business === true) return null;
+  if (method.startsWith('get')) {
+    if (strictBudgetRejection(error)) return { travelCode: 'TRAVEL_READ_LIMIT' };
+    if (strictServerBusinessError(error)) return { travelCode: 'TRAVEL_READ_REFUSED' };
+  }
+  if (error.isGovernedRejection || error.isServerBusinessError || error.serverErrorCode != null) return null;
+  if (['COMMERCE_OWNER', 'COMMERCE_BUSY', 'TRAVEL_STALE', 'TRAVEL_CURSOR'].includes(error.code)) {
+    return { travelCode: error.code };
+  }
+  return null;
+}
+
 /** manager 还原侧：IPC 值原样来自不可信通道，逐字段重新白名单校验。 */
 function normalizeOperationErrorMeta(meta) {
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
+  if (Object.hasOwn(meta, 'travelCode')) {
+    return Object.keys(meta).length === 1 && travelPanelError(meta.travelCode) ? { travelCode: meta.travelCode } : null;
+  }
+  if (Object.hasOwn(meta, 'bagSaleCode')) {
+    return Object.keys(meta).length === 1 && bagSaleErrorStatus(meta.bagSaleCode) ? { bagSaleCode: meta.bagSaleCode } : null;
+  }
   if (meta.governed === undefined && meta.reason === undefined) {
     return BUDGET_STAGES.has(meta.stage) ? { stage: meta.stage } : null;
   }
@@ -52,6 +101,8 @@ function normalizeOperationErrorMeta(meta) {
 function applyOperationErrorMeta(error, meta) {
   const normalized = normalizeOperationErrorMeta(meta);
   if (!normalized || !error || typeof error !== 'object') return null;
+  if (normalized.travelCode) error.travelCode = normalized.travelCode;
+  if (normalized.bagSaleCode) error.code = normalized.bagSaleCode;
   if (normalized.governed === true) {
     error.isGovernedRejection = true;
     error.governedReason = normalized.reason;
@@ -74,6 +125,9 @@ function strictServerBusinessError(error) {
 }
 
 module.exports = {
+  collectTravelErrorMeta,
+  travelPanelError,
+  bagSaleErrorStatus,
   strictBudgetRejection,
   collectOperationErrorMeta,
   normalizeOperationErrorMeta,

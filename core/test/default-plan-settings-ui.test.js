@@ -200,7 +200,7 @@ test('the default plan saves a reconnect delay only while opted in', async t => 
   assert.doesNotMatch(textOf(page.root), /重登延迟 \(分钟\)/);
   await setSwitch(page, label, true);
   await setInput(page, '重登延迟 (分钟)', 17);
-  assert.deepEqual((await save(page)).kickoutRelogin, { delayMinutes: 17, validUntil: '' });
+  assert.deepEqual((await save(page)).kickoutRelogin, { delayMinutes: 17, validUntil: '', maxAttempts: 0 });
   await page.reload();
   await section(page, '自动控制');
   assert.equal(input(page.root, label).checked, true);
@@ -261,7 +261,8 @@ test('both real sections save their current fields while retaining compatibility
   await setSwitch(page, '启用静默时段', true);
   await setSwitch(page, '优先种植 2×2 作物', true);
   await setInput(page, '种植延迟 (秒)', 7);
-  await setInput(page, '偷菜延迟 (秒)', 6);
+  await setInput(page, '偷菜延迟 (秒)', 1200);
+  await setSwitch(page, '只剩跳过的种子时，到商店补种', true);
   await setInput(page, '农场巡查最小 (秒)', 10);
   const downArrow = findAll(page.root, node => String(node.props.class || '').includes('i-carbon-arrow-down'))[0];
   assert.ok(downArrow, 'real seed ordering control');
@@ -281,7 +282,8 @@ test('both real sections save their current fields while retaining compatibility
   assert.equal(saved.friendQuietHours.enabled, true);
   assert.equal(saved.prioritize2x2Crops, true);
   assert.equal(saved.plantDelaySeconds, 7);
-  assert.equal(saved.stealDelaySeconds, 6);
+  assert.equal(saved.stealDelaySeconds, 1200);
+  assert.equal(saved.shopWhenBagSeedsSkipped, true);
   assert.equal(saved.intervals.farmMin, 10);
   assert.deepEqual(saved.bagSeedPriority, [202, 101]);
   assert.equal(saved.automation.farm, true);
@@ -296,6 +298,8 @@ test('both real sections save their current fields while retaining compatibility
   await page.reload();
   assert.equal(input(page.root, '启用静默时段').checked, true);
   assert.equal(input(page.root, '种植延迟 (秒)').props.value, 7);
+  assert.equal(input(page.root, '偷菜延迟 (秒)').props.value, 1200);
+  assert.equal(input(page.root, '只剩跳过的种子时，到商店补种').checked, true);
   await section(page, '自动控制');
   assert.equal(input(page.root, '农场巡查（浇水/除草/除虫）').checked, true);
   assert.equal(input(page.root, '购买数量').props.value, 8);
@@ -388,8 +392,8 @@ test('shared timing panel drops dead steal interval inputs and renders maturity 
   config.intervals.stealMax = 456;
   const page = await mountPage(t, config);
   assert.doesNotMatch(textOf(page.root), /偷菜巡查最小|偷菜巡查最大/, 'ineffective steal interval inputs must not render');
-  assert.match(textOf(page.root), /偷菜检查按好友作物成熟时间自动安排/);
-  assert.match(textOf(page.root), /暂无成熟时间时，约每5–8分钟重新发现/);
+  assert.match(textOf(page.root), /农场和牧场各自按好友成熟时间检查/);
+  assert.match(textOf(page.root), /留空则每次随机等待 5–8 分钟/);
   assert.match(textOf(page.root), /重点好友仍按在线状态和成熟时间检查/);
   for (const label of ['农场巡查最小 (秒)', '农场巡查最大 (秒)', '帮助巡查最小 (秒)', '帮助巡查最大 (秒)', '种植延迟 (秒)', '偷菜延迟 (秒)']) {
     const control = input(page.root, label);
@@ -405,10 +409,12 @@ test('non-default steal intervals survive real load, valid timing edits, save an
   assert.doesNotMatch(textOf(page.root), /偷菜巡查最小/);
   await setInput(page, '农场巡查最小 (秒)', 11);
   await setInput(page, '帮助巡查最大 (秒)', 44);
+  await setInput(page, '未知成熟时间的重新发现间隔（分钟）', 1);
   await setInput(page, '偷菜延迟 (秒)', 9);
   const saved = await save(page);
   assert.equal(saved.intervals.farmMin, 11);
   assert.equal(saved.intervals.helpMax, 44);
+  assert.equal(saved.intervals.stealRediscoveryMinutes, 1);
   assert.equal(saved.stealDelaySeconds, 9);
   assert.equal(saved.intervals.stealMin, 123, 'compat stealMin must pass through the real model chain untouched');
   assert.equal(saved.intervals.stealMax, 456, 'compat stealMax must pass through the real model chain untouched');
@@ -418,6 +424,11 @@ test('non-default steal intervals survive real load, valid timing edits, save an
   assert.equal(reloaded.intervals.stealMin, 123);
   assert.equal(reloaded.intervals.stealMax, 456);
   assert.equal(reloaded.intervals.farmMin, 11);
+  assert.equal(input(page.root, '未知成熟时间的重新发现间隔（分钟）').props.value, 1);
+  await setInput(page, '未知成熟时间的重新发现间隔（分钟）', '');
+  assert.equal((await save(page)).intervals.stealRediscoveryMinutes, null);
+  await page.reload();
+  assert.equal(input(page.root, '未知成熟时间的重新发现间隔（分钟）').props.value, '');
 });
 
 test('page load and local timing edits perform zero PUT', async (t) => {
@@ -519,4 +530,117 @@ test('account switch removes the risk dialog and an old confirmation cannot disa
   await flush(); assert.doesNotMatch(textOf(root), /不可量化地提高/);
   click(oldConfirm); await flush();
   assert.equal(draft.value.requestPolicy.enabled, true); assert.equal(draft.value.requestPolicy.total60s, 70);
+});
+
+test('the real sale controls show the three choices only when enabled and recover from rejected saves', async t => {
+  const config = completeConfig();
+  config.automation.sell_fruit_scope = ['both'];
+  const page = await mountPage(t, config);
+  await section(page, '自动控制');
+  const scope = () => findAll(page.root, node => node.tag === 'select' && node.props['aria-describedby'] === 'fruit-sale-scope-help')[0];
+  assert.equal(scope(), undefined);
+  await setSwitch(page, '自动卖果实', true);
+  assert.match(textOf(page.root), /黄金果实会自动卖出换取金豆豆/);
+  assert.deepEqual(scope().options.map(option => [option.props.value, textOf(option)]), [
+    ['normal', '仅普通果实'], ['golden', '仅黄金果实'], ['both', '普通和黄金果实'],
+  ]);
+  assert.equal((await save(page)).automation.sell_fruit_scope, 'normal');
+  scope().props['onUpdate:modelValue']('golden');
+  page.api.failure = 'response';
+  assert.equal((await save(page)).automation.sell_fruit_scope, 'golden');
+  assert.deepEqual(page.notifications.at(-1), ['synthetic rejected save', 'danger']);
+  page.api.failure = null;
+  assert.equal((await save(page)).automation.sell_fruit_scope, 'golden');
+  await page.reload();
+  await section(page, '自动控制');
+  assert.equal((await save(page)).automation.sell_fruit_scope, 'golden');
+  scope().props['onUpdate:modelValue']('both');
+  await setSwitch(page, '自动卖果实', false);
+  assert.equal(scope(), undefined);
+  const { sell, sell_fruit_scope: savedScope } = (await save(page)).automation;
+  assert.deepEqual([sell, savedScope], [false, 'both']);
+});
+
+test('the account sale controls publish the switch and scope together and retry a failed disk save', async t => {
+  const backend = require('../src/models/store');
+  const id = 'synthetic-sale-settings';
+  backend.applyConfigSnapshot({ shopWhenBagSeedsSkipped: false, automation: { sell: false, sell_fruit_scope: 'both' } }, { accountId: id });
+  const broadcasts = [];
+  let revision = 0;
+  const provider = require('../src/runtime/data-provider').createDataProvider({
+    store: backend, getAccounts: () => ({ accounts: [{ id }] }), nextConfigRevision: () => ++revision,
+    broadcastConfigToWorkers: accountId => {
+      const { sell, sell_fruit_scope: scope } = backend.getAutomation(accountId);
+      broadcasts.push([sell, scope]);
+    },
+    callWorkerApi: () => assert.fail('configuration must not call the game'),
+  });
+  const routes = new Map();
+  const app = Object.fromEntries(['get', 'post', 'put', 'delete'].map(method => [method,
+    (url, ...handlers) => routes.set(`${method} ${url}`, handlers.at(-1))]));
+  require('../src/controllers/admin-farm-resource-routes').registerAdminFarmResourceRoutes({
+    app, provider, getAccountIdFromRequest: () => id, canAccessAccount: (_req, accountId) => accountId === id,
+  });
+  const api = {
+    get: async () => ({ data: { ok: true, data: backend.getConfigSnapshot(id) } }),
+    async post(url, body) {
+      if (url === '/api/settings/save')
+        return { data: { ok: true, data: await provider.saveSettings(id, body) } };
+      assert.equal(url, '/api/automation');
+      const res = { status() { return this; }, json(value) { this.data = value; } };
+      await routes.get('post /api/automation')({ body }, res);
+      return res;
+    },
+  };
+  const { pinia, evaluateModule } = h;
+  const accountId = vue.ref(id);
+  pinia.setActivePinia(pinia.createPinia());
+  const useAccountStore = pinia.defineStore('account', () => ({ currentAccountId: accountId }));
+  const notifications = [];
+  let settingModule;
+  const resolve = spec => spec === 'vue' ? vue : spec === 'pinia' ? pinia
+    : spec === '@/api' ? { __esModule: true, default: api }
+      : spec === '@/stores/account' ? { useAccountStore } : spec === '@/stores/setting' ? settingModule
+        : spec === '@/utils/request-policy' ? evaluateModule(fs.readFileSync(path.join(WEB, 'src/utils/request-policy.ts'), 'utf8'), () => undefined) : undefined;
+  settingModule = evaluateModule(fs.readFileSync(path.join(WEB, 'src/stores/setting.ts'), 'utf8'), resolve);
+  const { useAutomationSettings } = evaluateModule(fs.readFileSync(path.join(WEB, 'src/composables/settings/useAutomationSettings.ts'), 'utf8'), resolve);
+  const Tab = compileSfcModule(path.join(WEB, 'src/components/settings/AutomationSettingsTab.vue'), resolve);
+  await settingModule.useSettingStore().fetchSettings(id);
+  const page = { root: makeNode('root') };
+  t.after(() => render(null, page.root));
+  render(vue.h({ setup() {
+    const form = useAutomationSettings({ currentAccountId: accountId, showAlert: (...args) => notifications.push(args) });
+    form.syncLocalAutomationSettings();
+    return () => vue.h(Tab, { currentAccountId: id, loading: false, saving: form.automationSaving.value,
+      settings: form.localAutomationSettings.value, autoCodeRefresh: form.localAutoCodeRefresh.value,
+      fertilizerOptions: [], fertilizerLandTypeOptions: [], onSave: form.saveAutomationSettings });
+  } }), page.root);
+  // Another settings page saves a planting strategy after this automation form loaded.
+  backend.applyConfigSnapshot({ bagSeedSkip: [20533], shopWhenBagSeedsSkipped: true }, { accountId: id });
+  await setSwitch(page, '自动卖果实', true);
+  const control = findAll(page.root, node => node.tag === 'select' && node.props['aria-describedby'] === 'fruit-sale-scope-help')[0];
+  control.props['onUpdate:modelValue']('normal');
+
+  const rename = fs.renameSync;
+  const storeFile = h.assertWriteInsidePrivateDir(path.join(h.privateDir, 'store.json'));
+  fs.renameSync = (from, to) => {
+    if (h.assertWriteInsidePrivateDir(to) === storeFile
+      && JSON.parse(fs.readFileSync(from, 'utf8')).accountConfigs[id].automation.sell)
+      throw new Error('synthetic sale config write failed');
+    return rename(from, to);
+  };
+  try {
+    click(button(page.root, '保存自动控制')); await flush();
+    assert.match(notifications.at(-1)[0], /synthetic sale config write failed/);
+    assert.equal(backend.isAutomationOn('sell', id), false);
+    assert.equal(backend.getSellFruitScope(id), 'both');
+    assert.ok(broadcasts.every(([sell]) => sell === false));
+  } finally { fs.renameSync = rename; }
+
+  click(button(page.root, '保存自动控制')); await flush();
+  assert.deepEqual(notifications.at(-1), ['自动控制设置已保存', 'primary']);
+  assert.deepEqual(broadcasts.filter(([sell]) => sell), [[true, 'normal']]);
+  assert.equal(backend.getSellFruitScope(id), 'normal');
+  assert.equal(backend.getShopWhenBagSeedsSkipped(id), true, 'saving automation must preserve a newer planting choice');
+  assert.deepEqual(backend.getBagSeedSkip(id), [20533]);
 });

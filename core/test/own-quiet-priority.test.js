@@ -16,8 +16,9 @@ const growing = (id, at) => ({ id, unlocked: true, plant: { id: 1001, season: 1,
   phases: at <= base ? [{ phase: 6, begin_time: at }] : [{ phase: 2, begin_time: base - 100 }, { phase: 6, begin_time: at }] } });
 const empty = id => ({ id, unlocked: true });
 const dead = id => ({ id, unlocked: true, plant: { id: 1001, phases: [{ phase: 7, begin_time: base - 1 }] } });
-function harness({ initial = [growing(1, base)], snapshot, multiSeason = false } = {}) {
+function harness({ initial = [growing(1, base)], snapshot, multiSeason = false, care = false } = {}) {
   let now = base; let lands = initial; let quiet = 600_000; let blockPlant; let failPlant = false; let failHarvest = false; let incomplete = false; let onPurchaseAttempt; let failBeforePurchase = false; let afterScope;
+  const timers = new Map();
   const flags = { farm: true, harvest: true, plant: true, farm_push: false }; const calls = []; const events = new EventEmitter();
   class Clock extends Date { static now() { return now * 1000; } }
   const deps = {
@@ -26,13 +27,19 @@ function harness({ initial = [growing(1, base)], snapshot, multiSeason = false }
     '../utils/utils': { ...utils, getServerTimeMs: () => now * 1000, getServerTimeSec: () => now, randomDelay: async () => {}, log() {}, logWarn() {} },
     '../models/store': { isAutomationOn: key => !!flags[key], getAutomation: () => flags, getPrioritize2x2Crops: () => false, getPauseRemainMs: () => quiet },
     './stats': { recordOperation() {} }, './daily-events': { recordEvent() {} },
-    './scheduler': { createScheduler: () => ({ setTimeoutTask() {}, bindTimeoutTask() {}, clearAll() {} }) },
+    './scheduler': { createScheduler: () => ({
+      setTimeoutTask(name, _delay, callback) { timers.set(name, callback); },
+      bindTimeoutTask() {}, clearAll() { timers.clear(); },
+    }) },
+    './linked-harvest': { linkedHarvest: { retryAt: () => 0 } },
+    './linked-planting-reminder': { observeLinkedEmptyPlots() {} },
     './farm-api': { getAllLands: async () => { calls.push(['AllLands']); return { lands: incomplete ? [] : lands }; },
-      harvest: async ids => { calls.push(['Harvest', [...ids]]); if (failHarvest) throw new Error('uncertain Harvest');
+      harvest: async ids => { calls.push(['Harvest', [...ids]]);
+        if (failHarvest) throw failHarvest === true ? new Error('uncertain Harvest') : failHarvest;
         const seasonOf = id => multiSeason === true || (multiSeason instanceof Set && multiSeason.has(id));
         lands = lands.map(land => ids.includes(land.id) ? { ...land, ...(seasonOf(land.id) ? growing(land.id, now + 60) : dead(land.id)) } : land);
         return { land: lands.filter(land => ids.includes(land.id)) }; },
-      farming() { throw new Error('unexpected Farming'); }, unlockLand() { throw new Error('unexpected unlock'); }, upgradeLand() { throw new Error('unexpected upgrade'); } },
+      farming(ids) { if (!care) throw new Error('unexpected Farming'); calls.push(['Farming', [...ids]]); }, unlockLand() { throw new Error('unexpected unlock'); }, upgradeLand() { throw new Error('unexpected upgrade'); } },
     './farm-land-analyzer': analyzer,
     './farm-fertilizer': { runFertilizerByConfig: async ids => calls.push(['Fertilize', [...ids]]) },
     './planting-service': { autoPlantEmptyLands: async (deadIds, emptyIds, _lands, options) => {
@@ -56,10 +63,11 @@ function harness({ initial = [growing(1, base)], snapshot, multiSeason = false }
   if (snapshot) {
     sandbox.incoming = snapshot;
     state.restoreBusinessState(vm.runInContext(`(function copy(v) { if(v instanceof Map)return new Map([...v].map(([k,x])=>[k,copy(x)])); if(Array.isArray(v))return v.map(copy); if(v&&typeof v==='object'){const out={};for(const[k,x]of Object.entries(v))out[k]=copy(x);return out;}return v;})(incoming)`, sandbox));
+    state.bindBusinessState();
   }
   farm.startFarmCheckLoop({ externalScheduler: true });
   events.on('farmHarvested', event => { if (event.quietPriority || quiet > 0) farm.deferOwnHarvestSale(); else calls.push(['Sell']); });
-  return { farm, flags, calls, events, state, advance(sec) { now += sec; utils.syncServerTime(now * 1000); },
+  return { farm, flags, calls, events, state, timers, advance(sec) { now += sec; utils.syncServerTime(now * 1000); },
     quiet(value) { quiet = value; }, get quietRemaining() { return quiet; }, setLands(value) { lands = value; },
     failPlant(value) { failPlant = value; }, failBeforePurchase(value) { failBeforePurchase = value; }, failHarvest(value) { failHarvest = value; }, incomplete(value) { incomplete = value; }, blockPlant(value) { blockPlant = value; },
     afterScope(value) { afterScope = value; },
@@ -80,7 +88,11 @@ test('own replant keeps friend yield after harvest and across quiet end; reentry
   assert.equal(priority.isActive(), true); assert.equal(behavior.ownHarvestIsDue(), true);
   h.quiet(0); assert.equal(behavior.ownHarvestIsImminent(), true);
   const count = h.calls.length; await h.farm.runFarmOperation('all', { automatic: true }); assert.equal(h.calls.length, count);
-  await assert.rejects(h.strike(), /事务仍在执行/); release(); await task; assert.equal(priority.isActive(), false);
+  await assert.rejects(h.strike(), { code: 'OWN_FARM_BUSY', message: /事务仍在执行/ });
+  release();
+  await task;
+  assert.equal(priority.isActive(), false);
+  assert.equal(h.calls.filter(call => call[0] === 'Harvest').length, 1);
 });
 test('multi-season growth and disabled plant never remove or plant; disabled harvest never reads', async () => {
   const h = harness({ multiSeason: true }); await h.strike(); assert.equal(h.calls.some(c => c[0] === 'Plant'), false);
@@ -151,6 +163,128 @@ test('multi-season four-cell crop clears its whole occupied footprint without pr
 
 // ── 连续成熟合并补种：到点收获仍逐块，收后读地/补种合并到最后一批 ──
 const quietCapsule = h => h.state.snapshotBusinessState().domains['services/farming-orchestrator.js'].value.ownQuietState;
+
+const capacityRejection = () => Object.assign(
+  new Error('gamepb.plantpb.PlantService.Harvest 错误: code=1003001 仓库已满，请及时清理'),
+  { isServerBusinessError: true, serverErrorCode: 1003001 },
+);
+const harvestCalls = h => h.calls.filter(([method]) => method === 'Harvest');
+
+async function expectCapacityRefusal(h) {
+  let outcome;
+  await assert.doesNotReject(async () => { outcome = await h.strike(); });
+  assert.equal(outcome.harvestedCount, 0);
+}
+
+test('ordinary refusal survives same-crop push and yields to a healthy future priority harvest without reading', async () => {
+  const h = harness({ initial: [growing(1, base), growing(2, base + 25)] });
+  h.advance(0); h.quiet(0); h.flags.plant = false; h.flags.farm_push = true;
+  h.failHarvest(capacityRejection());
+  await h.farm.checkFarm();
+  assert.deepEqual(h.calls, [['AllLands'], ['Harvest', [1]]]);
+  assert.equal(h.farm.getNextMatureDueAtMs(), (base + 25) * 1000);
+  const pushTimer = () => h.timers.get('farm_push_check');
+  h.advance(1);
+  h.events.emit('landsChanged', [growing(1, base)]);
+  assert.equal(typeof pushTimer(), 'function');
+  await pushTimer()();
+  await h.strike();
+  assert.deepEqual(harvestCalls(h), [['Harvest', [1]]]);
+  h.advance(24); h.failHarvest(false);
+  const before = h.calls.length;
+  assert.equal((await h.strike()).harvestedCount, 1);
+  assert.deepEqual(h.calls.slice(before), [['Harvest', [2]], ['AllLands']]);
+  assert.equal(h.farm.getNextMatureDueAtMs(), (base + 120) * 1000);
+});
+
+test('priority capacity refusal does not require reconciliation and ordinary retries skip it until the shared deadline', async () => {
+  const h = harness(); h.flags.plant = false;
+  h.failHarvest(capacityRejection());
+  await expectCapacityRefusal(h);
+  assert.deepEqual(h.calls, [['AllLands'], ['Harvest', [1]]]);
+  const state = quietCapsule(h);
+  assert.equal(state.refreshNeeded, false);
+  assert.deepEqual([...state.uncertainHarvest], []);
+  assert.deepEqual([...state.pending], []);
+  assert.equal(state.salePending, false);
+  h.quiet(0); h.advance(119);
+  await h.farm.checkFarm();
+  await h.strike();
+  assert.deepEqual(harvestCalls(h), [['Harvest', [1]]]);
+  h.advance(1); h.failHarvest(false);
+  assert.equal((await h.strike()).harvestedCount, 1);
+  assert.deepEqual(harvestCalls(h), [['Harvest', [1]], ['Harvest', [1]]]);
+});
+
+test('missing begin time preserves the synthetic deadline across snapshot, push and checkpoint until manual success', async () => {
+  const missingBegin = { id: 1, unlocked: true, plant: { id: 1001, season: 1, phases: [{ phase: 6 }] } };
+  const h = harness({ initial: [missingBegin] });
+  h.failHarvest(capacityRejection());
+  await expectCapacityRefusal(h);
+  const capsule = h.state.snapshotBusinessState();
+  const restored = harness({ initial: [missingBegin], snapshot: capsule });
+  restored.flags.plant = false; restored.quiet(0); restored.advance(5);
+  restored.events.emit('landsChanged', [missingBegin]);
+  await restored.farm.checkFarm();
+  assert.deepEqual(restored.calls, [['AllLands']]);
+  assert.equal(restored.farm.getNextMatureDueAtMs(), (base + 120) * 1000);
+  assert.equal((await restored.farm.runFarmOperation('harvest')).harvestedCount, 1);
+  assert.equal(restored.farm.getNextMatureDueAtMs(), 0);
+  assert.deepEqual(Object.keys(quietCapsule(restored).capacityRetries), []);
+  const oldState = capsule.domains['services/farming-orchestrator.js'].value.ownQuietState;
+  delete oldState.capacityRetries;
+  delete oldState.harvestCrops;
+  const legacy = harness({ initial: [missingBegin], snapshot: capsule }); legacy.flags.plant = false;
+  legacy.advance(0);
+  legacy.events.emit('landsChanged', [missingBegin]);
+  assert.equal((await legacy.strike()).harvestedCount, 1);
+});
+
+test('a push proving a fresh maturity or a new season releases the old crop retry immediately', async () => {
+  for (const newCrop of [growing(1, base + 2), {
+    id: 1, unlocked: true, plant: { id: 1001, season: 2, phases: [{ phase: 6 }] },
+  }]) {
+    const h = harness(); h.flags.plant = false;
+    h.failHarvest(capacityRejection());
+    await expectCapacityRefusal(h);
+    h.advance(1); h.setLands([newCrop]); h.events.emit('landsChanged', [newCrop]);
+    h.advance(1); h.failHarvest(false);
+    const before = h.calls.length;
+    assert.equal((await h.strike()).harvestedCount, 1);
+    assert.deepEqual(h.calls.slice(before), [['Harvest', [1]], ['AllLands']]);
+  }
+});
+
+test('a complete snapshot removes the retry for a missing land before that land reappears', async () => {
+  const h = harness({ initial: [growing(1, base), empty(2)] });
+  h.flags.plant = false;
+  h.failHarvest(capacityRejection());
+  await expectCapacityRefusal(h);
+  h.quiet(0);
+  h.advance(1);
+  h.setLands([empty(2)]);
+  await h.farm.checkFarm();
+  h.setLands([growing(1, base), empty(2)]);
+  h.events.emit('landsChanged', [growing(1, base)]);
+  h.failHarvest(false);
+  assert.equal((await h.strike()).harvestedCount, 1);
+  assert.deepEqual(harvestCalls(h), [['Harvest', [1]], ['Harvest', [1]]]);
+});
+
+test('lookalike capacity errors retain uncertain reconciliation before another harvest', async () => {
+  for (const error of [Object.assign(capacityRejection(), { serverErrorCode: '1003001' }),
+    Object.assign(capacityRejection(), { isServerBusinessError: false }),
+    Object.assign(capacityRejection(), { message: 'Harvest 1003001' })]) {
+    const h = harness(); h.flags.plant = false;
+    h.failHarvest(error);
+    await assert.rejects(h.strike(), err => err === error);
+    assert.equal(quietCapsule(h).refreshNeeded, true);
+    h.advance(30); h.setLands([dead(1)]); h.failHarvest(false);
+    await h.strike();
+    assert.deepEqual(harvestCalls(h), [['Harvest', [1]]]);
+    assert.equal(h.calls.filter(([method]) => method === 'AllLands').length, 3);
+  }
+});
 
 test('24 plots ripening every 2s merge replant into one batch; waits never count as backoff', async () => {
   const h = harness({ initial: Array.from({ length: 24 }, (_, i) => growing(i + 1, base + 2 * i)) });
@@ -301,7 +435,7 @@ test('merged 24-plot segment stays inside the real governor 80 total / 30 per-me
     // 明确的补种夹具：批量移除、一次商店读/买、每块一次 Plant。
     // 只证明这份回放的预算，不代表真实背包/策略的全部额外请求。
     sequence.push([PLANT_SVC, 'RemovePlant'], [SHOP_SVC, 'ShopInfo'], [SHOP_SVC, 'BuyGoods']);
-    for (const id of call[1]) sequence.push([PLANT_SVC, 'Plant']);
+    sequence.push(...call[1].map(() => [PLANT_SVC, 'Plant']));
   }
   for (const [service, method] of sequence) {
     assert.equal(governor.checkRequest(service, method, now).allowed, true, `${service}.${method}`);
@@ -347,4 +481,29 @@ test('governor keeps hard blocks while urgent, HOT and own-harvest chains pass',
   slowed.setUrgentMode(false); slowed.setWatchMode(true, now + 60_000);
   assert.equal(slowed.checkRequest(VISIT_SVC, 'Enter', now + 1).allowed, true);
   assert.equal(slowed.checkRequest(PLANT_SVC, 'AllLands', now + 1).allowed, true);
+});
+test('手动一键务农合并缺水、草和虫的地块，自动跳过草虫的设置只限制自动巡田', async () => {
+  const water = growing(1, base + 3600);
+  water.plant.dry_num = 1;
+  const weed = growing(2, base + 3600);
+  weed.plant.weed_owners = [42];
+  const insect = growing(3, base + 3600);
+  insect.plant.phases[0].insect_time = base - 8;
+  const mixed = growing(4, base + 3600);
+  Object.assign(mixed.plant.phases[0], { dry_time: base - 6, weeds_time: base - 2, insect_time: base - 4 });
+  const clear = growing(5, base + 3600);
+  clear.plant.phases[0].weeds_time = base + 100;
+  const h = harness({ initial: [water, weed, insect, mixed, clear], care: true });
+  h.quiet(0);
+  h.flags.plant = false;
+  h.flags.skip_own_weed_bug = true;
+  const manual = await h.farm.runFarmOperation('clear');
+  const automatic = await h.farm.runFarmOperation('all', { automatic: true });
+  h.flags.skip_own_weed_bug = false;
+  await h.farm.runFarmOperation('all', { automatic: true });
+  assert.deepEqual(h.calls.filter(([name]) => name === 'Farming').map(([, ids]) => ids.sort()), [
+    [1, 2, 3, 4], [1, 4], [1, 2, 3, 4],
+  ]);
+  assert.ok(manual.actions.includes('一键务农草2/虫2/水2'));
+  assert.ok(automatic.actions.includes('一键务农水2'));
 });

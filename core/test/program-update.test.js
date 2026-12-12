@@ -30,7 +30,8 @@ test('version operations require an administrator; no request URL or shell body 
     const routes = [];
     const app = { get: (url, ...handlers) => routes.push({ url, handlers }), post: (url, ...handlers) => routes.push({ url, handlers }) };
     const auth = () => {}; const superRole = () => {};
-    require('../src/controllers/admin-super-admin-routes').registerAdminSuperAdminRoutes({ app, requireAdminToken: auth, requireSuperAdminRole: superRole });
+    const provider = { prepareWxRestart() {}, validateWxRestart() {} };
+    require('../src/controllers/admin-super-admin-routes').registerAdminSuperAdminRoutes({ app, provider, requireAdminToken: auth, requireSuperAdminRole: superRole });
     const updates = routes.filter(r => r.url.includes('program-update'));
     assert.equal(updates.length, 6);
     for (const route of updates) {
@@ -41,8 +42,8 @@ test('version operations require an administrator; no request URL or shell body 
     updater.begin = (...provided) => { args = provided; return { phase: 'queued' }; };
     try {
         let result;
-        updates.find(r => r.url.endsWith('/install')).handlers[2]({ body: { url: 'untrusted', command: 'danger', path: '/elsewhere' } }, { json: value => { result = value; } });
-        assert.deepEqual(args, []); assert.equal(result.ok, true);
+        updates.find(r => r.url.endsWith('/install')).handlers[2]({ body: { wxRestart: 'untrusted', url: 'untrusted', command: 'danger', path: '/elsewhere' } }, { json: value => { result = value; } });
+        assert.deepEqual(args, [{ wxRestart: provider }]); assert.equal(result.ok, true);
     } finally { updater.begin = original; }
 });
 
@@ -161,6 +162,17 @@ test('rollback revalidates the old package even when its link was never switched
     fs.unlinkSync(link); fs.symlinkSync(next, link, 'dir'); overlay.restoreOverlay(record); assert.equal(fs.realpathSync(link), old);
     fs.appendFileSync(path.join(old, 'manifest.json'), ' ');
     assert.throws(() => overlay.restoreOverlay(record), /rollback_unproven/);
+
+    const manifest = path.join(next, 'manifest.json');
+    const redirected = path.join(next, 'copy.json');
+    fs.renameSync(manifest, redirected);
+    fs.symlinkSync(redirected, manifest);
+    assert.throws(() => overlay.verifyPackage(next), /overlay_manifest_invalid/);
+    fs.unlinkSync(manifest);
+    const duplicate = JSON.parse(fs.readFileSync(redirected, 'utf8'));
+    duplicate.assets.push({ file: 'preload.cjs', sha256: duplicate.privatePreloadSha256 });
+    put(next, 'manifest.json', duplicate);
+    assert.throws(() => overlay.verifyPackage(next), /overlay_duplicate_path/);
 });
 
 test('version checks report no update and never overwrite an update that began during the remote lookup', async () => {
@@ -269,4 +281,24 @@ test('an internal published handoff releases only its own pending transaction an
         const args={root:repo,dataDir:dir,publishedTarget:{commit:target,version:'1.0.1'},sourceCommit:scenario==='wrong'?'c'.repeat(40):target,resolvePane:()=>'%fixture',spawn:()=>{spawns++;const child=new(require('node:events').EventEmitter)();child.unref=()=>{};return child;}};
         if(scenario==='own'){assert.equal(updater.begin(args).phase,'queued');assert.equal(spawns,1);}else{assert.throws(()=>updater.begin(args),/evolution_busy/);assert.equal(spawns,0);assert.equal(updater.lockHeld(dir),false);}
     }
+});
+test('equivalent official Git URLs install, while mirrors and archives only read the fixed official release', async () => {
+    const root = fs.mkdtempSync(path.join(temp, 'update-source-'));
+    const dataDir = path.join(root, 'data');
+    fs.mkdirSync(path.join(root, 'core'));
+    fs.writeFileSync(path.join(root, 'core/package.json'), JSON.stringify({ version: '2.3.65' }));
+    cp.execFileSync('git', ['init', '-q', root]);
+    const checkRelease = () => updater.check({ root, dataDir, readPublishedVersion: async () => '2.3.66',
+        readRemoteHead: () => assert.fail('a third-party origin must not be contacted') });
+    const result = await checkRelease();
+    assert.equal(updater.publicState({ root, state: result }).updateAvailable, false);
+    assert.equal(result.latestVersion, '2.3.66');
+    const ssh = require('node:url').format({ protocol: 'ssh:', slashes: true, hostname: 'github.com', port: 22, auth: 'git', pathname: '/xb-fishing/QQ-FARM-EVOLUTION.git/' });
+    cp.execFileSync('git', ['remote', 'add', 'origin', ssh], { cwd: root });
+    updater.assertTrustedOrigin(root);
+    cp.execFileSync('git', ['remote', 'set-url', 'origin', '../mirror.git'], { cwd: root });
+    assert.equal((await checkRelease()).phase, 'manual');
+    assert.throws(() => updater.begin({ root, dataDir }), /untrusted_update_source/);
+    assert.equal(fs.existsSync(dataDir), false);
+    fs.rmSync(root, { recursive: true, force: true });
 });

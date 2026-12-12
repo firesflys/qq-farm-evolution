@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import type { Account } from '@/stores/account'
+import { nextTick, ref } from 'vue'
 import AccountModal from '@/components/AccountModal.vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import HarvestLinkSettings from '@/components/settings/HarvestLinkSettings.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { getPlatformClass, getPlatformLabel } from '@/stores/account'
 
 defineProps<{
-  accounts: any[]
+  accounts: Account[]
   accountsLoading: boolean
   currentAccountId: string | number | null | undefined
   userIsAdmin: boolean
@@ -39,6 +42,14 @@ const emit = defineEmits<{
   closeClearStoppedConfirm: []
   confirmClearStopped: []
 }>()
+
+const harvestLinkAccountId = ref('')
+
+async function openRelatedHarvestLink(accountId: string) {
+  harvestLinkAccountId.value = accountId
+  await nextTick()
+  document.getElementById(`harvest-link-button-${accountId}`)?.focus()
+}
 
 function accountAvatar(acc: any) {
   const direct = String(acc?.avatar || acc?.avatarUrl || acc?.avatar_url || '').trim()
@@ -93,12 +104,12 @@ function accountAvatar(acc: any) {
     </div>
 
     <div v-if="accountsLoading && accounts.length === 0" class="py-8 text-center text-gray-500">
-      <div i-svg-spinners-90-ring-with-bg class="mb-2 inline-block text-2xl" />
+      <div class="i-svg-spinners-90-ring-with-bg mb-2 inline-block text-2xl" />
       <div>加载中...</div>
     </div>
 
     <div v-else-if="accounts.length === 0" class="rounded-lg bg-white py-12 text-center shadow dark:bg-gray-800">
-      <div i-carbon-user-avatar class="mb-4 inline-block text-4xl text-gray-400" />
+      <div class="i-carbon-user-avatar mb-4 inline-block text-4xl text-gray-400" />
       <p class="mb-4 text-gray-500">
         暂无账号
       </p>
@@ -147,7 +158,7 @@ function accountAvatar(acc: any) {
                 </span>
                 <span
                   v-if="acc.autoLogin === false"
-                  class="rounded px-1.5 py-0.5 text-[10px] font-medium leading-tight bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
+                  class="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-700 font-medium leading-tight dark:bg-amber-900/30 dark:text-amber-400"
                 >
                   不登录
                 </span>
@@ -162,7 +173,7 @@ function accountAvatar(acc: any) {
             <BaseButton
               variant="secondary"
               size="sm"
-              class="border rounded-full whitespace-nowrap shadow-sm transition-all duration-500 ease-in-out active:scale-95"
+              class="whitespace-nowrap border rounded-full shadow-sm transition-all duration-500 ease-in-out active:scale-95"
               :class="[acc.running ? 'sm:w-20 border-red-200 bg-red-50 text-red-600 hover:bg-red-100 focus:ring-red-500 active:border-red-300 dark:border-red-800 dark:bg-red-900/20 dark:text-red-400 dark:hover:bg-red-900/30 dark:focus:ring-red-500 dark:active:border-red-700' : 'sm:w-28 border-green-200 bg-green-50 text-green-600 hover:bg-green-100 focus:ring-green-500 active:border-green-300 dark:border-green-800 dark:bg-green-900/20 dark:text-green-400 dark:hover:bg-green-900/30 dark:focus:ring-green-500 dark:active:border-green-700']"
               @click.stop="emit('toggle', acc)"
             >
@@ -173,7 +184,7 @@ function accountAvatar(acc: any) {
               v-if="acc.autoLogin !== false"
               variant="secondary"
               size="sm"
-              class="border rounded-full border-amber-200 bg-amber-50 text-amber-700 shadow-sm hover:bg-amber-100 focus:ring-amber-500 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-400 dark:hover:bg-amber-900/30"
+              class="border border-amber-200 rounded-full bg-amber-50 text-amber-700 shadow-sm dark:border-amber-800 dark:bg-amber-900/20 hover:bg-amber-100 dark:text-amber-400 focus:ring-amber-500 dark:hover:bg-amber-900/30"
               title="停止并禁止自动登录，重启 bot 也不会上号"
               @click.stop="emit('holdOffline', acc)"
             >
@@ -190,7 +201,18 @@ function accountAvatar(acc: any) {
             </span>
           </div>
 
-          <div class="flex flex-1 justify-end gap-1 sm:flex-initial sm:gap-2">
+          <div class="flex flex-1 flex-wrap justify-end gap-1 sm:flex-initial sm:gap-2">
+            <BaseButton
+              :id="`harvest-link-button-${acc.id}`"
+              variant="ghost"
+              size="sm"
+              :aria-expanded="harvestLinkAccountId === String(acc.id)"
+              :aria-controls="`harvest-link-${acc.id}`"
+              @click.stop="harvestLinkAccountId = harvestLinkAccountId === String(acc.id) ? '' : String(acc.id)"
+            >
+              <div class="i-carbon-link mr-1" aria-hidden="true" />
+              收获关联
+            </BaseButton>
             <BaseButton
               :data-testid="`apply-default-plan-${acc.id}`"
               variant="ghost"
@@ -200,7 +222,7 @@ function accountAvatar(acc: any) {
               title="应用默认方案"
               @click="emit('applyDefaultPlan', acc)"
             >
-              <div v-if="defaultPlanApplyingId !== String(acc.id)" i-carbon-document-import />
+              <div v-if="defaultPlanApplyingId !== String(acc.id)" class="i-carbon-document-import" />
             </BaseButton>
             <BaseButton
               variant="ghost"
@@ -208,7 +230,7 @@ function accountAvatar(acc: any) {
               title="设置"
               @click="emit('settings', acc)"
             >
-              <div i-carbon-settings />
+              <div class="i-carbon-settings" />
             </BaseButton>
             <BaseButton
               variant="ghost"
@@ -216,7 +238,7 @@ function accountAvatar(acc: any) {
               title="编辑"
               @click="emit('edit', acc)"
             >
-              <div i-carbon-edit />
+              <div class="i-carbon-edit" />
             </BaseButton>
             <BaseButton
               variant="ghost"
@@ -224,9 +246,17 @@ function accountAvatar(acc: any) {
               title="删除"
               @click="emit('delete', acc)"
             >
-              <div i-carbon-trash-can />
+              <div class="i-carbon-trash-can" />
             </BaseButton>
           </div>
+        </div>
+        <div :id="`harvest-link-${acc.id}`" @click.stop>
+          <HarvestLinkSettings
+            v-if="harvestLinkAccountId === String(acc.id)"
+            :account-id="String(acc.id)"
+            :accounts="accounts"
+            @open-account="openRelatedHarvestLink"
+          />
         </div>
       </div>
     </div>

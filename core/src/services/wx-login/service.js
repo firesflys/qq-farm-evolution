@@ -5,6 +5,7 @@ const __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.WxLoginService = void 0;
 const node_crypto_1 = __importDefault(require("node:crypto"));
+const { registerQrSession } = require("./qr-registration");
 const { getNativeWxLoginCode } = require("./native-protocol");
 function asRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -35,7 +36,7 @@ function storeCookies(cookies, headers) {
         const pair = value.split(";", 1)[0].trim();
         const separator = pair.indexOf("=");
         if (separator > 0)
-            cookies.set(pair.slice(0, separator), pair.slice(separator + 1));
+            cookies.set(pair.slice(0, separator), pair.slice(separator + 1).trim().replace(/^"([^"]*)"$/, "$1"));
     }
 }
 async function request(url, cookies, init = {}, timeout = 35e3) {
@@ -47,16 +48,20 @@ async function request(url, cookies, init = {}, timeout = 35e3) {
         let body = init.body;
         for (let redirects = 0; redirects <= 5; redirects++) {
             const headers = new Headers(init.headers);
-            headers.set("User-Agent", USER_AGENT);
+            if (!headers.has("User-Agent"))
+                headers.set("User-Agent", USER_AGENT);
             if (cookies.size && !headers.has("Cookie"))
                 headers.set("Cookie", cookieHeader(cookies));
             const response = await fetch(currentUrl, { ...init, method, body, headers, redirect: "manual", signal: controller.signal });
             storeCookies(cookies, response.headers);
             const location = response.headers.get("location");
-            if (response.status < 300 || response.status >= 400 || !location) {
+            if (init.redirect === "manual" || response.status < 300 || response.status >= 400 || !location) {
                 return { status: response.status, body: Buffer.from(await response.arrayBuffer()), headers: response.headers };
             }
-            currentUrl = new URL(location, currentUrl).toString();
+            const next = new URL(location, currentUrl);
+            if (next.origin !== new URL(currentUrl).origin)
+                throw new Error("微信登录请求发生跨站跳转，请重新获取二维码");
+            currentUrl = next.toString();
             if (response.status === 303 || (response.status === 301 || response.status === 302) && method === "POST") {
                 method = "GET";
                 body = void 0;
@@ -67,12 +72,6 @@ async function request(url, cookies, init = {}, timeout = 35e3) {
     finally {
         clearTimeout(timer);
     }
-}
-function requiredCookie(cookies, name) {
-    const value = cookies.get(name);
-    if (!value)
-        throw new Error(`WeChat OAuth callback did not provide ${name}`);
-    return value;
 }
 function positiveSeconds(value, fallback = DEFAULT_CREDENTIAL_EXPIRES_IN_SECONDS) {
     const seconds = Number.parseInt(String(value || ""), 10);
@@ -110,13 +109,15 @@ function credentialResponseError(stage, data) {
 }
 class WxLoginService {
     async createQrSession() {
-        const cookies = /* @__PURE__ */ new Map();
+        // Register before issuing the QR. Only this short-lived session owns the state.
+        const guid = await registerQrSession();
+        const cookies = new Map();
         const params = new URLSearchParams({
             appid: OAUTH_APP_ID,
             redirect_uri: `${CALLBACK_URL}?login_type=WX`,
             response_type: "code",
             scope: "snsapi_login,snsapi_runtime_pcsdk",
-            state: "web",
+            state: guid,
             fast_login: "1",
             self_redirect: "true"
         });
@@ -129,10 +130,10 @@ class WxLoginService {
         const qr = await request(`${QR_IMAGE_BASE}${encodeURIComponent(uuid)}`, cookies);
         if (qr.status < 200 || qr.status >= 300)
             throw new Error(`Unable to download WeChat QR image (HTTP ${qr.status})`);
-        return { session: { cookies, uuid }, qr: qr.body };
+        return { session: { cookies, uuid, guid }, qr: qr.body };
     }
     async poll(session) {
-        if (session.oauthCode)
+        if (session.oauthCode || session.oauthCallbackComplete)
             return "authorized";
         const params = new URLSearchParams({ uuid: String(session.uuid || ""), _: String(Date.now()) });
         const response = await request(`${QR_POLL_URL}?${params}`, session.cookies, {}, 35e3);
@@ -149,7 +150,7 @@ class WxLoginService {
         if (errcode === "402")
             return "expired";
         if (errcode === "405") {
-            const code = /wx_code\s*=\s*'([^']+)'/.exec(body)?.[1];
+            const code = /wx_code\s*=\s*["']([^"']+)["']/.exec(body)?.[1];
             if (!code)
                 throw new Error("WeChat authorization response did not include a code");
             session.oauthCode = code;
@@ -161,19 +162,48 @@ class WxLoginService {
         if (session.loginBuffer && session.openid)
             return { openid: session.openid, loginBuffer: session.loginBuffer };
         if (!session.oauthCallbackComplete) {
+            if (session.oauthCallbackAttempted || !/^[a-f0-9]{32}$/.test(session.guid || "")) {
+                throw Object.assign(new Error("扫码授权会话已失效，请重新获取二维码"), { wxStage: "oauth_callback" });
+            }
             if (!session.oauthCode)
                 throw new Error("Waiting for scan authorization");
             // OAuth code is single-use: resume a failed buffer exchange from cookies,
             // never replay an already consumed authorization callback.
-            if (session.oauthCallbackAttempted)
-                throw new Error("扫码授权兑换未完成，请重新获取二维码");
             session.oauthCallbackAttempted = true;
-            const params = new URLSearchParams({ login_type: "WX", code: session.oauthCode, state: "web" });
-            const callback = await request(`${CALLBACK_URL}?${params}`, session.cookies);
-            if (callback.status < 200 || callback.status >= 400)
-                throw new Error(`WeChat authorization callback failed (HTTP ${callback.status})`);
-            session.openid = requiredCookie(session.cookies, "openid");
-            session.accesstoken = requiredCookie(session.cookies, "accesstoken");
+            const guid = session.guid;
+            const params = new URLSearchParams({ login_type: "WX", code: session.oauthCode, state: guid });
+            session.oauthCode = void 0;
+            // The callback can grant credentials on a redirect. Its landing page
+            // is unrelated to the exchange and must not receive these cookies.
+            const cookies = new Map([["guid", guid]]);
+            const callback = await request(`${CALLBACK_URL}?${params}`, cookies, {
+                redirect: "manual",
+                headers: {
+                    "User-Agent": "YYBAppClient/5.10.8200.6949",
+                    "Referer": `${new URL(QR_CONNECT_URL).origin}/`,
+                    "Ual-Access-Guid": guid,
+                },
+            }).catch(() => {
+                throw Object.assign(new Error("微信授权兑换网络异常，请重新获取二维码"), { wxStage: "oauth_callback" });
+            });
+            const openid = cookies.get("openid");
+            const accessToken = cookies.get("accesstoken");
+            if (callback.status < 200 || callback.status >= 400 || !openid || !accessToken) {
+                let upstreamCode;
+                try {
+                    const { code } = JSON.parse(callback.body.toString("utf8"));
+                    if (Number.isInteger(code) && Math.abs(code) <= 999999)
+                        upstreamCode = code;
+                } catch { /* Never include response text or credentials in errors. */ }
+                throw Object.assign(new Error(callback.status >= 400
+                    ? `微信授权兑换失败（HTTP ${callback.status}），请重新获取二维码并在微信内确认`
+                    : "微信授权兑换未返回凭据，请重新获取二维码并在微信内确认"), {
+                    wxStage: "oauth_callback", wxCode: callback.status, upstreamCode,
+                });
+            }
+            session.cookies = cookies;
+            session.openid = openid;
+            session.accesstoken = accessToken;
             session.refreshtoken = session.cookies.get("refreshtoken") || "";
             session.loginType = session.cookies.get("logintype") || "WX";
             session.credentialExpiresIn = positiveSeconds(session.cookies.get("expires_in"));
@@ -226,7 +256,7 @@ class WxLoginService {
                 "Ual-Access-Login-Type": "2",
                 "Ual-Access-Openid": session.openid,
                 "Ual-Access-Businessid": "pc_yyb",
-                "Ual-Access-Guid": "web",
+                "Ual-Access-Guid": session.guid || "web",
                 "Ual-Access-Nonce": nonce,
                 "Ual-Access-Requestid": String(node_crypto_1.default.randomInt(1e3, 1e4)),
                 "Ual-Access-Signature": signature,
@@ -333,6 +363,7 @@ class WxLoginService {
     destroy(session) {
         session.cookies.clear();
         session.oauthCode = void 0;
+        session.guid = void 0;
         session.oauthCallbackComplete = false;
         session.oauthCallbackAttempted = false;
         session.openid = void 0;

@@ -2,8 +2,6 @@
 // Persistent-session async operation tracking.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
-  getBag = require('./business-state').wrapBusinessFunction('services/warehouse.js:getBag', getBag);
-  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   getBagForPanel = require('./business-state').wrapBusinessFunction('services/warehouse.js:getBagForPanel', getBagForPanel);
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   sellItems = require('./business-state').wrapBusinessFunction('services/warehouse.js:sellItems', sellItems);
@@ -47,13 +45,15 @@ const {
   getPlantImageByPhase,
   isSeedItem,
 } = require('../config/gameConfig');
-const { isAutomationOn } = require('../models/store');
+const { isAutomationOn, getPauseRemainMs, getSellFruitScope } = require('../models/store');
 const { sendMsgAsync: nativeSendMsgAsync, networkEvents, getUserState } = require('../utils/network');
 const ownQuietPriority = require('./own-quiet-priority');
 const sendMsgAsync = ownQuietPriority.wrapSend(nativeSendMsgAsync);
 const { types } = require('../utils/proto');
 const { toLong, toNum, log, logWarn, sleep } = require('../utils/utils');
 const { updateStatusGold } = require('./status');
+const { reconcileGold } = require('./wallet-reconciliation');
+const { isGoldItem, isExperienceItem } = require('./item-amounts');
 const { auditBagSeedCoverage } = require('./seed-catalog-audit');
 
 // ---- 常量 ----
@@ -106,87 +106,16 @@ function getDateKey() {
   return `${year}-${month}-${day}`;
 }
 
-// ---- RPC 调用 ----
+const { getBag, getBagItems, inspectBagItemShows, bagShowStates } = require('./bag-reader');
+const { createPanelCache } = require('./commerce-panels');
 
-// 观察既有 field 100 的结构；没有经过 schema 核实的文字不能自动变成种子。
-const { inspectBagItemShows } = require('./bag-item-evidence');
-const bagShowStates = new Map();
-
-function observeUnknownBagItems(rawBody, reply) {
-  const unknownIds = new Set(getBagItems(reply)
-    .map(item => toNum(item.id)).filter(id => id > 0 && !getItemById(id)));
-  const observations = inspectBagItemShows(rawBody, unknownIds);
-  for (const [id, evidence] of observations) {
-    const signature = JSON.stringify(evidence);
-    if (bagShowStates.get(id) === signature) continue;
-    if (bagShowStates.size >= 200 && !bagShowStates.has(id)) continue;
-    bagShowStates.set(id, signature);
-    log('仓库', `背包物品 ${id} 展示字段观察: ${evidence.state}`, {
-      module: 'warehouse', event: 'bag_item_show_evidence', itemId: id,
-      result: evidence.state, showBytes: evidence.showBytes, fields: evidence.fields,
-    });
-  }
-}
-
-async function getBag(timeout) {
-  const request = types.BagRequest.encode(types.BagRequest.create({})).finish();
-  const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Bag', request, timeout);
-  const reply = types.BagReply.decode(body);
-  observeUnknownBagItems(body, reply);
-  return reply;
-}
-
-// ---- 面板背包读取缓存（下游刷新不穿透腾讯上游） ----
-// 面板 Dashboard(10s)/Settings(15s)/BagPanel(60s) 固定轮询 /api/bag 与
-// /api/bag/seeds；无缓存时每次直发 ItemService.Bag（日志实测为亚毫秒稳定
-// 固定间隔，属机器指纹）。语义与 interact.js 相同：60s 成功缓存 + 在途合并
-// + 60s 失败冷却；Sell/Use/BatchUse 成功后失效。只供面板读路径使用，
-// 种植（getBagSeeds）与农场决策仍走无缓存的 getBag()。
+// Only dashboard inventory and the seed picker may reuse a completed read.
 const BAG_PANEL_CACHE_MS = 60 * 1000;
-let panelBagCache = null;
-let panelBagCacheAt = 0;
-let panelBagInFlight = null;
-let panelBagRetryAfter = 0;
+const panelBag = createPanelCache('背包读取冷却中，请稍后再试', '背包已更新，请刷新');
+const invalidatePanelBagCache = panelBag.clear;
 
 async function getBagForPanel() {
-  const now = Date.now();
-  if (panelBagCache && now - panelBagCacheAt < BAG_PANEL_CACHE_MS) {
-    return panelBagCache;
-  }
-  if (panelBagInFlight) return panelBagInFlight;
-  if (now < panelBagRetryAfter) {
-    throw new Error('背包读取冷却中，请稍后再试');
-  }
-  const pending = (async () => {
-    try {
-      const bag = await getBag();
-      if (panelBagInFlight === pending) {
-        panelBagCache = bag;
-        panelBagCacheAt = Date.now();
-        panelBagRetryAfter = 0;
-      }
-      return bag;
-    } catch (err) {
-      if (panelBagInFlight === pending) {
-        panelBagRetryAfter = Date.now() + BAG_PANEL_CACHE_MS;
-      }
-      throw err;
-    }
-  })();
-  panelBagInFlight = pending;
-  try {
-    return await pending;
-  } finally {
-    if (panelBagInFlight === pending) panelBagInFlight = null;
-  }
-}
-
-function invalidatePanelBagCache() {
-  panelBagCache = null;
-  panelBagCacheAt = 0;
-  panelBagRetryAfter = 0;
-  // 在途读取也解除引用：其完成体检查 inFlight === pending 失败，不会写回旧数据
-  panelBagInFlight = null;
+  return panelBag.read('inventory', require('./commerce-ledger').ownership(), BAG_PANEL_CACHE_MS, getBag);
 }
 
 function toSellItem(raw, exactMaterial = false) {
@@ -211,19 +140,24 @@ function toSellItem(raw, exactMaterial = false) {
   return item;
 }
 
+const { isRanchCanBalance } = require('../config/ranch-cans');
+
 function assertBagItemActionable(itemId) {
+  if (isRanchCanBalance(itemId)) {
+    throw Object.assign(new Error('牧场罐头容器是时长余额，请在牧场使用'), { code: 'BAG_BALANCE_ONLY' });
+  }
   if (getItemById(itemId)?.catalogOnly) {
     throw Object.assign(new Error('该物品仅用于目录展示，暂无背包操作'), { code: 'BAG_ITEM_CATALOG_ONLY' });
   }
 }
 
-async function sellItems(items, guard) {
+async function sellItems(items, guard, automaticScope) {
   for (const item of items) assertBagItemActionable(item?.id);
   const materials = require('../gameConfig/MilkTeaActivity.json').recipes;
   const includesMaterials = items.some(item => materials.some(row => row.fruitItemId > 0 && row.fruitItemId === toNum(item?.id)));
   // Guarded sales invalidate the cache only while their connection still owns the operation.
   const send = guard
-    ? () => guard(() => sendSellItems(items, includesMaterials, false))
+    ? () => guard(() => sendSellItems(items, includesMaterials, false, automaticScope))
     : () => sendSellItems(items, includesMaterials);
   if (includesMaterials) {
     return require('./milk-tea-activity').withMilkTeaMaterialSale(items, send);
@@ -231,12 +165,14 @@ async function sellItems(items, guard) {
   return send();
 }
 
-async function sendSellItems(items, exactMaterials = false, invalidateCache = true) {
+async function sendSellItems(items, exactMaterials = false, invalidateCache = true, automaticScope) {
   const materialIds = exactMaterials ? new Set(require('../gameConfig/MilkTeaActivity.json').recipes.map(row => row.fruitItemId).filter(id => id > 0)) : null;
   const request = types.SellRequest.encode(
     types.SellRequest.create({ items: items.map(item => toSellItem(item, materialIds?.has(toNum(item?.id)) === true)) })
   ).finish();
-  const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Sell', request);
+  const { body } = automaticScope === undefined
+    ? await sendMsgAsync('gamepb.itempb.ItemService', 'Sell', request)
+    : await sendMsgAsync('gamepb.itempb.ItemService', 'Sell', request, undefined, { automaticFruitSaleScope: automaticScope });
   if (invalidateCache) invalidatePanelBagCache();
   return types.SellReply.decode(body);
 }
@@ -245,7 +181,7 @@ async function sendSellItems(items, exactMaterials = false, invalidateCache = tr
  * 使用背包物品。官方请求要求携带物品 UID；未显式传入时从背包查找。
  */
 async function useItem(itemId, count = 1, uid = 0) {
-  const { decimalOf, assertPositiveInt } = require('./manual-commerce');
+  const { decimalOf, assertPositiveInt } = require('./commerce-ledger');
   const idText = assertPositiveInt(itemId, '物品编号');
   assertBagItemActionable(idText);
   const countText = assertPositiveInt(count, '使用数量');
@@ -275,7 +211,7 @@ async function useItem(itemId, count = 1, uid = 0) {
 }
 
 async function batchUseItems(entries) {
-  const { decimalOf, assertPositiveInt } = require('./manual-commerce');
+  const { decimalOf, assertPositiveInt } = require('./commerce-ledger');
   const items = (entries || []).map((e) => {
     const uid = decimalOf(e.uid ?? 0);
     if (!uid) throw new Error('物品 UID 必须为精确的非负64位整数');
@@ -307,16 +243,6 @@ function isGoldenFruitItem(id, info) {
 
 function isActivitySeedInfo(info) {
   return !!(info && !Number(info.type) && String(info.name || '').trim().endsWith('种子'));
-}
-
-/**
- * 从背包回复中提取物品列表
- */
-function getBagItems(reply) {
-  if (reply && reply.item_bag && reply.item_bag.items && reply.item_bag.items.length) {
-    return reply.item_bag.items;
-  }
-  return reply && reply.items ? reply.items : [];
 }
 
 /**
@@ -500,7 +426,7 @@ async function openFertilizerGiftPacksSilently() {
 function getGoldFromItems(items) {
   for (const item of items || []) {
     const id = toNum(item.id);
-    if (id === 1001 || id === 500001) {
+    if (isGoldItem(id)) {
       const count = toNum(item.count);
       if (count > 0) return count;
     }
@@ -545,8 +471,8 @@ async function getCurrentTotalsFromBag() {
   for (const item of items) {
     const id = toNum(item.id);
     const count = toNum(item.count);
-    if (id === 1001 || id === 500001) gold = count;
-    if (id === 1002 || id === 500002) exp = count;
+    if (isGoldItem(id)) gold = count;
+    if (isExperienceItem(id)) exp = count;
   }
   return { gold, exp };
 }
@@ -564,7 +490,7 @@ async function getBagDetail() {
     const count = toNum(item.count);
     const uid = toNum(item.uid);
     const countDec = String(item.count ?? '');
-    const uidDec = String(item.uid ?? '');
+    const uidDec = String(item.uid ?? 0);
     if (id <= 0 || count <= 0) continue;
     originalItems.push({ id, count, uid, countDec, uidDec, mutantTypes: (item.mutant_types || []).map(String), locked: item.locked === true || item.is_locked === true });
   }
@@ -582,15 +508,16 @@ async function getBagDetail() {
     let name = info && info.name ? String(info.name) : serverShowName;
     let category = 'item';
 
-    if (id === 1001 || id === 500001) { name = '金币'; category = 'gold'; }
-    else if (id === 1002 || id === 500002) { name = '经验'; category = 'exp'; }
+    if (isGoldItem(id)) { name = '金币'; category = 'gold'; }
+    else if (id === 1002) { name = '点券'; category = 'coupon'; }
+    else if (isExperienceItem(id)) { name = name || '经验'; category = 'exp'; }
     else if (getPlantByFruitId(id)) {
       if (!name) name = `${getFruitName(id)  }果实`;
       category = 'fruit';
     } else if (Number(info && info.type) === 4 || Number(info && info.type) === 17) {
       // 活动产出物可能尚未进入 Plant.json，但活动回包已确认它是果实/产出物。
       // type 17 = 已登记黄金果实（官方提取 type 语义，如无本地 Plant 映射的
-      // 1040525）；仅影响展示分类，不构成 isFruitItemId 的自动出售资格。
+      // 1040525）；展示分类本身不代表物品可自动出售。
       category = 'fruit';
     } else if (seedPlant || isSeedItem(id) || isActivitySeedInfo(info) || serverShowName.endsWith('种子')) {
       if (!name) name = `${seedPlant?.name || serverShowName.replace(/种子$/, '') || '未知'}种子`;
@@ -600,7 +527,7 @@ async function getBagDetail() {
     if (!name) name = `物品${  id}`;
 
     const interactionType = info && info.interaction_type ? String(info.interaction_type) : '';
-    const catalogOnly = info?.catalogOnly === true;
+    const catalogOnly = info?.catalogOnly === true || isRanchCanBalance(id);
     const priceInfo = catalogOnly ? undefined : info;
     const priceId = Number(priceInfo?.price_id) || 0;
     const directSell = String(priceInfo?.sells || '').match(/^(\d+):(\d+)$/);
@@ -609,7 +536,7 @@ async function getBagDetail() {
     const priceDec = directSell ? directSell[2] : String(priceInfo?.price ?? 0);
     const priceUnit =
       effectivePriceId === 1005 ? '金豆豆' :
-      effectivePriceId === 200 ? '点券' : '金';
+      effectivePriceId === 1002 || effectivePriceId === 200 ? '点券' : '金';
 
     if (!merged.has(id)) {
       merged.set(id, {
@@ -642,11 +569,15 @@ async function getBagDetail() {
     }
   }
 
-  const { bagItemQuote, quoteFingerprint } = require('./manual-commerce');
+  const { bagItemQuote, bagSalePanelState, saleHolds } = require('./bag-sale');
+  const { quoteFingerprint } = require('./commerce-ledger');
+  const journal = bagSalePanelState();
   for (const item of merged.values()) {
-    const quote = bagItemQuote(item.id, originalItems);
+    const quote = bagItemQuote(item.id, originalItems, journal.saleReviews?.[item.id]);
+    const holds = saleHolds(item.id, journal);
+    if (holds.length) item.saleHolds = holds;
     item.saleQuoteFingerprint = quoteFingerprint(quote);
-    item.sellable = quote.sellable && quote.price !== '' && quote.priceId > 0 && BigInt(quote.price) > 0n;
+    item.sellable = !journal.unavailable && quote.sellable && quote.price !== '' && quote.priceId > 0 && BigInt(quote.price) > 0n;
   }
 
   // 计算容器时间显示
@@ -682,15 +613,18 @@ async function getBagDetail() {
 
 // ---- 出售果实 ----
 
-/**
- * 出售所有果实
- */
+function getActiveFruitSaleScope() {
+  if (!isAutomationOn('sell') || getPauseRemainMs?.() > 0 || ownQuietPriority.inScope?.() || ownQuietPriority.isActive()) return null;
+  return getSellFruitScope?.() ?? 'normal';
+}
+
 let automaticSaleInFlight;
 async function sellAllFruits() {
   if (automaticSaleInFlight) return automaticSaleInFlight;
-  if (!isAutomationOn('sell') || ownQuietPriority.inScope?.()) return;
-  const { withAutomaticBagSale } = require('./manual-commerce');
-  automaticSaleInFlight = withAutomaticBagSale(runAutomaticFruitSale)
+  const scope = getActiveFruitSaleScope();
+  if (!scope) return;
+  const { withAutomaticBagSale } = require('./bag-sale');
+  automaticSaleInFlight = withAutomaticBagSale(sale => runAutomaticFruitSale(sale, scope), getBag)
     .catch(err => {
       if (err.code !== 'COMMERCE_BUSY' && err.code !== 'COMMERCE_OWNER') logWarn('仓库', `出售失败: ${err.message}`);
     })
@@ -698,10 +632,19 @@ async function sellAllFruits() {
   return automaticSaleInFlight;
 }
 
-async function runAutomaticFruitSale(sale) {
-  const { decimalOf } = require('./manual-commerce');
+async function runAutomaticFruitSale(sale, scope) {
+  const { decimalOf } = require('./commerce-ledger');
+  const { getSaleQualification } = require('./bag-sale');
+  const canSell = () => sale.valid() && getActiveFruitSaleScope() === scope;
+  const assertCanSell = () => {
+    if (canSell()) return;
+    throw Object.assign(new Error('自动出售设置、限时保护或账号连接已变化'), {
+      code: 'COMMERCE_PAUSED', isLocalRequestRejection: true,
+    });
+  };
+  if (!canSell()) return;
   const bag = await getBag();
-  if (!sale.valid()) return;
+  if (!canSell()) return;
   const fruits = [];
   const targetCounts = new Map();
   const lockedTargets = new Set();
@@ -718,15 +661,26 @@ async function runAutomaticFruitSale(sale) {
       continue;
     }
     const info = getItemById(Number(id));
-    if (!count || count === '0' || !isFruitItemId(id) || info?.catalogOnly || isGoldenFruitItem(id, info) || info?.auto_sell === false
-      || (info?.sell_cond && !info.sells)) continue;
+    if (!count || count === '0' || isRanchCanBalance(id) || info?.catalogOnly || info?.auto_sell === false || (info?.sell_cond && !info.sells)) continue;
+    const golden = isGoldenFruitItem(id, info);
+    if (golden) {
+      if (scope === 'normal' || !info || info.sell_cond) continue;
+      const { sellable, priceId, price } = getSaleQualification(id);
+      if (!sellable || priceId !== 1005 || !price || BigInt(price) <= 0n) continue;
+    } else if (scope === 'golden' || !isFruitItemId(id)) continue;
     const explicitlyOpen = ['locked', 'is_locked'].some(field => Object.hasOwn(item, field) && item[field] === false);
-    fruits.push({ id, uid, count, key, explicitlyOpen });
+    fruits.push({ id, uid, count, key, explicitlyOpen, golden });
   }
 
   const observedTargets = Array.isArray(bag?.item_bag?.items)
     ? new Set([...targetCounts.keys()].map(key => `bag:${key}`)) : null;
   const batches = sale.plan(fruits.filter(row => targetCounts.get(row.key) === 1), lockedTargets, observedTargets, SELL_BATCH_SIZE);
+  if (fruits.length && !batches.length) {
+    log('仓库', '本轮没有可提交的果实，请在背包查看锁定状态或核对出售记录', {
+      module: 'warehouse', event: 'sell_done', result: 'skipped',
+    });
+    return;
+  }
   if (fruits.length === 0) {
     log('仓库', '无果实可出售');
     return;
@@ -735,25 +689,45 @@ async function runAutomaticFruitSale(sale) {
   const totalsBefore = getCurrentTotals();
   const prevGold = totalsBefore.gold;
   let totalGoldFromReply = 0;
+  let totalGoldBeans = 0n;
+  let soldOrdinaryFruit = false;
+  let soldGoldenFruit = false;
   let derivedGold = prevGold;
   const soldLabels = [];
-  let soldTotalCount = 0;
+  let soldTotalCount = 0n;
   let interrupted = false;
 
   for (const [index, batch] of batches.entries()) {
     if (!sale.valid()) return;
-    if (!isAutomationOn('sell') || ownQuietPriority.isActive()) {
+    if (!canSell()) {
       interrupted = true;
       break;
     }
     try {
-      const reply = await sellItems(batch, send => sale.sell(batch, send, invalidatePanelBagCache));
-      const { gain, nextKnownGold } = deriveGoldGainFromSellReply(reply, derivedGold);
-      derivedGold = nextKnownGold;
-      totalGoldFromReply += Math.max(0, toNum(gain));
+      const reply = await sellItems(batch, send => {
+        assertCanSell();
+        return sale.sell(batch, () => {
+          assertCanSell();
+          return send();
+        }, invalidatePanelBagCache);
+      }, scope);
+      if (batch.some(fruit => !fruit.golden)) {
+        soldOrdinaryFruit = true;
+        const { gain, nextKnownGold } = deriveGoldGainFromSellReply(reply, derivedGold);
+        derivedGold = nextKnownGold;
+        totalGoldFromReply += Math.max(0, toNum(gain));
+      }
+      if (batch.some(fruit => fruit.golden)) {
+        soldGoldenFruit = true;
+        for (const item of reply?.get_items || []) {
+          const count = decimalOf(item.count);
+          if (toNum(item.id) === 1005 && count) totalGoldBeans += BigInt(count);
+        }
+      }
       for (const fruit of batch) {
-        soldLabels.push(`${getFruitName(Number(fruit.id))}x${fruit.count}`);
-        soldTotalCount += Number(fruit.count);
+        const name = fruit.golden ? getItemById(Number(fruit.id))?.name : getFruitName(Number(fruit.id));
+        soldLabels.push(`${name || getFruitName(Number(fruit.id))}x${fruit.count}`);
+        soldTotalCount += BigInt(fruit.count);
       }
     } catch (err) {
       if (!sale.valid()) return;
@@ -771,13 +745,13 @@ async function runAutomaticFruitSale(sale) {
 
   // 等待金币更新
   let finalGold = prevGold;
-  const startWait = Date.now();
-  while (!interrupted && Date.now() - startWait < 3000) {
-    if (!sale.valid()) return;
-    const state = getUserState();
-    const stateGold = state && state.gold ? state.gold : finalGold;
-    if (stateGold !== prevGold) { finalGold = stateGold; break; }
-    await sleep(200);
+  if (soldOrdinaryFruit && !interrupted) {
+    const deadline = Date.now() + 3000;
+    for (let remaining = 15; remaining > 0 && canSell() && Date.now() < deadline; remaining--) {
+      const stateGold = Number(getUserState()?.gold ?? prevGold);
+      if (stateGold !== prevGold) { finalGold = stateGold; break; }
+      await sleep(200);
+    }
   }
 
   if (!sale.valid()) return;
@@ -788,45 +762,53 @@ async function runAutomaticFruitSale(sale) {
 
   // 金币结算：优先用状态差值，回退到出售响应
   let bagGoldGain = 0;
-  if (!interrupted && goldByState <= 0 && totalGoldFromReply <= 0) {
+  if (soldOrdinaryFruit && !interrupted && canSell() && goldByState <= 0 && totalGoldFromReply <= 0) {
     try {
       const bagAfter = await getBag();
       const bagGold = getGoldFromItems(getBagItems(bagAfter));
-      if (bagGold > prevGold) bagGoldGain = bagGold - prevGold;
+      if (canSell() && bagGold > prevGold) bagGoldGain = bagGold - prevGold;
     } catch {}
   }
 
   if (!sale.valid()) return;
-  const totalGoldGain = Math.max(totalGoldFromReply, goldByState, bagGoldGain);
+  // A concurrent grant must not be attributed to a sale with a known receipt.
+  const totalGoldGain = totalGoldFromReply || Math.max(goldByState, bagGoldGain);
 
   // 若状态未更新但出售有响应，手动修正状态
-  if (!interrupted && goldByState <= 0 && totalGoldGain > 0) {
+  if (!interrupted && canSell() && goldByState <= 0 && totalGoldGain > 0) {
     const state = getUserState();
     if (state) {
       if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
         require('../utils/network').correctSessionWallet('saleFallback', { previousGold: prevGold, gain: totalGoldGain });
-      } else {
-        state.gold = Number(state.gold || 0) + totalGoldGain;
+      } else if (reconcileGold(state, prevGold, totalGoldGain)) {
         updateStatusGold(state.gold);
       }
     }
   }
 
-  log('仓库', `出售 ${soldLabels.join(', ')}${totalGoldGain > 0 ? `，获得 ${totalGoldGain} 金币` : ''}`, {
+  const goldBean = String(totalGoldBeans);
+  const reportSale = totalGoldGain > 0 || soldGoldenFruit;
+  const goldMessage = totalGoldGain > 0 ? `，获得 ${totalGoldGain} 金币` : '';
+  const goldBeanMessage = totalGoldBeans > 0n ? `，获得 ${goldBean} 金豆豆` : '，金豆豆收益待确认';
+  const message = soldGoldenFruit
+    ? `出售 ${soldTotalCount} 个果实${goldBeanMessage}${goldMessage}（${soldLabels.join(', ')}）`
+    : `出售 ${soldLabels.join(', ')}${goldMessage}`;
+  log('仓库', message, {
     module: 'warehouse',
-    event: totalGoldGain > 0 ? 'sell_success' : 'sell_done',
-    result: totalGoldGain > 0 ? 'ok' : 'unknown_gain',
+    event: reportSale ? 'sell_success' : 'sell_done',
+    result: reportSale ? 'ok' : 'unknown_gain',
     count: soldLabels.length,
-    soldCount: soldTotalCount,
+    soldCount: Number(soldTotalCount),
     gold: totalGoldGain,
+    goldBean,
     totalsBefore,
     totalsAfter,
     totalsDeltaGold: goldDelta,
     totalsDeltaExp: expDelta,
   });
 
-  if (totalGoldGain > 0) {
-    networkEvents.emit('sell', { gold: totalGoldGain, count: soldTotalCount });
+  if (reportSale) {
+    networkEvents.emit('sell', { gold: totalGoldGain, goldBean, soldGoldenFruit, count: Number(soldTotalCount) });
   }
 }
 
@@ -996,18 +978,17 @@ module.exports = {
 // Persistent-session data capsule. No handles, functions or in-flight work.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState, restoreContainer } = require('./business-state');
-  registerDataState('services/warehouse.js', () => ({ fertilizerGiftDoneDateKey, fertilizerGiftLastOpenAt, bagShowStates, panelBagCache, panelBagCacheAt, panelBagRetryAfter, lastUnclassifiedSignature, lastUnclassifiedReportedIds, lastFallbackSeedSignature, lastFallbackSeedReportedIds }), value => {
+  registerDataState('services/warehouse.js', () => ({ fertilizerGiftDoneDateKey, fertilizerGiftLastOpenAt, bagShowStates, lastUnclassifiedSignature, lastUnclassifiedReportedIds, lastFallbackSeedSignature, lastFallbackSeedReportedIds }), value => {
       fertilizerGiftDoneDateKey = value.fertilizerGiftDoneDateKey;
       fertilizerGiftLastOpenAt = value.fertilizerGiftLastOpenAt;
       restoreContainer(bagShowStates, value.bagShowStates);
-      panelBagCache = value.panelBagCache;
-      panelBagCacheAt = value.panelBagCacheAt;
-      panelBagRetryAfter = value.panelBagRetryAfter;
+      // Never reuse a former worker's inventory without its live connection.
+      invalidatePanelBagCache();
       const previousIds = new Set(value.lastUnclassifiedSignature.split(',').map(Number)
         .filter(id => Number.isFinite(id) && id > 0));
       lastUnclassifiedSignature = sampleUnclassifiedIds(previousIds).join(',');
       restoreContainer(lastUnclassifiedReportedIds, value.lastUnclassifiedReportedIds);
       lastFallbackSeedSignature = value.lastFallbackSeedSignature;
       restoreContainer(lastFallbackSeedReportedIds, value.lastFallbackSeedReportedIds);
-  }, { idle: () => !panelBagInFlight, });
+  }, { idle: panelBag.idle, });
 }

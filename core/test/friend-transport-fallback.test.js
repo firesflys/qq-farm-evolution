@@ -1,7 +1,7 @@
 'use strict';
-const test = require('node:test'), assert = require('node:assert/strict');
-const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), crypto = require('node:crypto'), vm = require('node:vm');
-const temp = fs.realpathSync(os.tmpdir()), repo = path.resolve(__dirname, '../..');
+const test = require('node:test'); const assert = require('node:assert/strict');
+const fs = require('node:fs'); const path = require('node:path'); const os = require('node:os'); const crypto = require('node:crypto'); const vm = require('node:vm');
+const temp = fs.realpathSync(os.tmpdir()); const repo = path.resolve(__dirname, '../..');
 assert.ok(temp !== repo && !temp.startsWith(repo + path.sep));
 const prefix = path.resolve(temp, 'friend-transport-'); assert.equal(path.dirname(prefix), temp);
 const data = fs.mkdtempSync(prefix); assert.equal(fs.realpathSync(data), data);
@@ -23,10 +23,10 @@ test.after(() => {
 const biz = code => Object.assign(new Error('synthetic refusal'), { isServerBusinessError: true, serverErrorCode: code });
 const transport = kind => Object.assign(new Error('synthetic failure'), kind === 'budget' ? { isGovernedRejection: true, governedReason: 'budget_total' } : kind === 'epoch' ? { code: 'SESSION_EPOCH_RETIRED' } : {});
 function fixture(outcomes = [], flags = {}) {
-  const calls = [], records = [], logs = [], saved = new Map();
-  let lands = [11, 12, 13], entered = 0;
+  const calls = []; const records = []; const logs = []; const saved = new Map();
+  let lands = [11, 12, 13]; let entered = 0;
   const install = (name, exports) => { const file = require.resolve(name); if (!saved.has(file)) saved.set(file, require.cache[file]); require.cache[file] = { id: file, filename: file, loaded: true, exports }; };
-  const utils = { toNum: n => Number(n) || 0, log: (...args) => { if (flags.logThrows && args[2]?.event === 'friend_visit_failure') throw Error('synthetic diagnostic sink'); logs.push(args); }, logWarn() {}, randomDelay: async () => {}, sleep: async () => {} };
+  const utils = { toNum: n => Number(n) || 0, log: (...args) => { if (flags.logThrows && args[2]?.event === 'friend_visit_failure') throw new Error('synthetic diagnostic sink'); logs.push(args); }, logWarn() {}, randomDelay: async () => {}, sleep: async () => {} };
   install('../src/utils/utils', utils);
   install('../src/config/config', { PlantPhase: { MATURE: 4 } });
   install('../src/models/store', { getPlantBlacklist: () => [], isAutomationOn: key => (key === 'friend_steal' && flags.steal !== false) || flags.help && key === 'friend_help' || flags.bad && key === 'friend_bad', getPauseRemainMs: () => 0 });
@@ -38,15 +38,18 @@ function fixture(outcomes = [], flags = {}) {
   install('../src/services/warehouse', { sellAllFruits: async () => calls.push('sell') });
   install('../src/services/friend-api', {
     enterFriendFarm: async () => { entered++; calls.push('enter'); return { lands: lands.map(id => ({ id, plant: { id: 40001, stealable: true, phases: [{ phase: 4 }], steal_num: 3 } })) }; },
-    leaveFriendFarm: async () => calls.push('leave'), checkCanOperateRemote: async () => { calls.push('precheck'); return flags.deferred ? { canOperate: false, canStealNum: 0, deferred: true } : { canOperate: true, canStealNum: 0 }; }, handleFriendEnterError: () => ({ handled: false }),
+    leaveFriendFarm: async () => calls.push('leave'), checkCanOperateRemote: async (_gid, op) => {
+      calls.push('precheck');
+      if (flags.precheck) return flags.precheck(op);
+      return flags.deferred ? { canOperate: false, canStealNum: 0, deferred: true } : { canOperate: true, canStealNum: 0 }; }, handleFriendEnterError: () => ({ handled: false }),
   });
   install('../src/services/fertilizer-watch', { inspectFriendLands: () => ({ ripeAt: 0 }), unwatchFriend() {}, isPriorityGid: () => flags.priority !== false });
   install('../src/services/friend-activity', { noteEnterPresence: () => ({ onlineEdge: false }) });
   install('../src/services/farm-land-analyzer', { getCurrentPhase: () => ({ phase: 4 }) });
-  install('../src/services/friend-land-analyzer', { analyzeFriendLands: () => ({ stealable: [...lands], stealableInfo: lands.map(landId => ({ landId, name: 'synthetic crop' })), needWeed: [31], needBug: [32], needWater: [33], canPutBug: [34], canPutWeed: [35] }) });
+  install('../src/services/friend-land-analyzer', { analyzeFriendLands: () => ({ stealable: [...lands], stealableInfo: lands.map(landId => ({ landId, name: 'synthetic crop' })), needWeed: [31], needBug: [32], needWater: [33], canPutBug: flags.noBadTargets ? [] : [34], canPutWeed: flags.noBadTargets ? [] : [35] }) });
   const write = async (_gid, ids) => { calls.push([...ids]); const value = outcomes.shift(); if (value instanceof Error) throw value; if (value?.then) return value; return value || { qty: ids.length * 2 }; };
   install('../src/services/friend-operation-limits', { stealHarvest: write, sumHarvestItemCount: r => ({ total: r.qty, detail: 'synthetic crop' }), getCanGetHelpExp: () => true, setCanGetHelpExp() {}, canGetExpByCandidates: () => true,
-    helpWeed: async () => { calls.push('help'); if (flags.helpError) throw flags.helpError; }, helpWater: async () => { calls.push('help'); }, helpInsecticide: async () => { calls.push('help'); }, getBadRemainingTimes: () => 20, getRemainingTimes: () => 20, BAD_DAILY_LIMIT: 20,
+    helpWeed: async () => { calls.push('help'); if (flags.helpError) throw flags.helpError; }, helpWater: async () => { calls.push('help'); }, helpInsecticide: async () => { calls.push('help'); }, getBadRemainingTimes: () => flags.sharedRemaining ?? 20, getRemainingTimes: () => flags.itemRemaining ?? 20, BAD_DAILY_LIMIT: 20,
     putInsectsDetailed: async () => { calls.push('bad'); return { ok: 1 }; }, putWeedsDetailed: async () => { calls.push('bad'); return { ok: 1 }; } });
   const source = require.resolve('../src/services/friend-visit'); saved.set(source, require.cache[source]); delete require.cache[source]; const service = require(source);
   const tally = { steal: 0, weed: 0, bug: 0, water: 0, putBug: 0, putWeed: 0 };
@@ -54,6 +57,43 @@ function fixture(outcomes = [], flags = {}) {
     run: mode => service[mode]({ gid: 42, name: 'synthetic friend' }, tally, 7, 'synthetic-owner'),
     restore() { for (const [file, previous] of saved) { if (previous) require.cache[file] = previous; else delete require.cache[file]; } } };
 }
+test('inconclusive prechecks keep successful writes, actual denials and timeouts distinct', async () => {
+  const queried = [];
+  const h = fixture([], { help: true, precheck(op) {
+    queried.push(op);
+    if (op === 10006) return { canOperate: false, canStealNum: 0 };
+    return { canOperate: true, canStealNum: 0, inconclusiveOperationId: op };
+  } });
+  try {
+    assert.equal((await h.run('visitFriend')).acted, true);
+    assert.deepEqual(queried, [10004, 10005, 10006, 10007]);
+    assert.equal(h.tally.steal, 3);
+    assert.equal(h.tally.weed, 1);
+    assert.equal(h.tally.bug, 0);
+    const receipts = h.logs.filter(row => row[2]?.event === '好友操作回执').map(row => row[2]);
+    assert.deepEqual(receipts.map(row => [row.action, row.acknowledgedLands]), [['偷菜', 3], ['除草', 1], ['浇水', 1]]);
+  } finally { h.restore(); }
+  const failed = fixture([transport('timeout')], { precheck: op => ({
+    canOperate: true, canStealNum: 0, inconclusiveOperationId: op,
+  }) });
+  try {
+    const result = await failed.service.doFriendOperation(42, 'steal');
+    assert.equal(result.ok, false);
+    assert.equal(result.count, 0);
+    assert.equal(failed.logs.find(row => row[2]?.event === '好友操作回执')?.[2]?.result, 'unconfirmed');
+    assert.deepEqual(failed.calls, ['enter', 'precheck', [11, 12, 13], 'leave']);
+  } finally { failed.restore(); }
+});
+
+test('ordinary visits do not precheck mischief when there are no targets or no remaining quota', async () => {
+  for (const eligibility of [{ noBadTargets: true }, { sharedRemaining: 0 }, { itemRemaining: 0 }]) {
+    const h = fixture([], { steal: false, bad: true, ...eligibility });
+    try {
+      await h.run('visitFriend');
+      assert.deepEqual(h.calls, ['enter', 'leave']);
+    } finally { h.restore(); }
+  }
+});
 for (const mode of ['visitFriend', 'visitFriendForSteal']) {
   test(`${mode}: transport/epoch/budget batch failure never replays singles or advances other writes`, async () => {
     for (const kind of ['timeout', 'epoch', 'budget']) {
@@ -67,11 +107,14 @@ for (const mode of ['visitFriend', 'visitFriendForSteal']) {
       const result = await h.run(mode); assert.deepEqual(h.calls.filter(Array.isArray), [[11, 12, 13], [11], [12]]); assert.equal(result.retryNeeded, true); assert.equal(result.acted, true); assert.equal(h.tally.steal, 1); assert.deepEqual(h.records, [['steal', 4]]); assert.ok(!h.calls.includes('help') && !h.calls.includes('bad'));
       // The existing due result consumer must preserve both evidence caches.
       const source = fs.readFileSync(path.resolve(__dirname, '../src/services/friend-orchestrator.js'), 'utf8');
-      const extract = name => { const a = source.indexOf(`function ${name}(`), b = source.indexOf('\n}\n', a); assert.ok(a >= 0 && b > a); return source.slice(a, b + 2); };
-      const due = new Map([[42, 100]]), action = new Map([[42, { dueAt: 100 }]]);
-      const sandbox = { friendReadLifecycleSeq: 1, toNum: Number, Date, friendSummaryDueByGid: due, summaryDueActionCache: action, recomputeFriendSummaryClocks() {}, getWatchlistFriendGids: () => [], process: { env: {} }, watchlistPollRipeAt: new Map(), watchlistPollNextAt: new Map(), nextWatchlistPollDelayMs: () => 1 };
-      vm.runInNewContext(extract('settleSummaryDueActionCacheAfterVisit') + '\n' + extract('applyStealVisitResult') + '\nthis.apply=applyStealVisitResult;', sandbox);
-      sandbox.apply(42, result, 100); assert.equal(due.has(42), true); assert.equal(action.has(42), true);
+      const extract = name => { const a = source.indexOf(`function ${name}(`); const b = source.indexOf('\n}\n', a); assert.ok(a >= 0 && b > a); return source.slice(a, b + 2); };
+      const summarySchedule = require('../src/services/friend-summary-schedule').createFriendSummarySchedule();
+      summarySchedule.update([{ gid: 42, plant: { stealPlantNum: 3 } }], { now: 100, myGid: 1, blacklist: new Set() });
+      const sandbox = { friendReadLifecycleSeq: 1, toNum: Number, Date, summarySchedule };
+      vm.runInNewContext(`${extract('applyStealVisitResult')  }\nthis.apply=applyStealVisitResult;`, sandbox);
+      sandbox.apply(42, result, 150);
+      assert.equal(summarySchedule.nearest(150), 150);
+      assert.equal(summarySchedule.entries()[0].stealableSince, 100);
       h.calls.length = 0; h.setLands([12, 13]); const recovered = await h.run(mode);
       assert.equal(h.entered, 2); assert.deepEqual(h.calls.filter(Array.isArray), [[12, 13]]); assert.equal(recovered.acted, true); assert.equal(h.records.filter(x => x[0] === 'steal').length, 2); assert.equal(h.tally.steal, 3);
     } finally { h.restore(); }
@@ -79,7 +122,7 @@ for (const mode of ['visitFriend', 'visitFriendForSteal']) {
   test(`${mode}: priority business single refusal preserves fallback; malformed markers stop`, async () => {
     const h = fixture([biz(12345), biz(12346), { qty: 2 }, { qty: 2 }]);
     try { const result = await h.run(mode); assert.deepEqual(h.calls.filter(Array.isArray), [[11, 12, 13], [11], [12], [13]]); assert.equal(h.tally.steal, 2); assert.notEqual(result.retryNeeded, true); } finally { h.restore(); }
-    for (const error of [Object.assign(Error('synthetic'), { isServerBusinessError: 'true', serverErrorCode: 1 }), biz(0), biz('0x10'), Object.assign(biz(1), { unknown: true })]) {
+    for (const error of [Object.assign(new Error('synthetic'), { isServerBusinessError: 'true', serverErrorCode: 1 }), biz(0), biz('0x10'), Object.assign(biz(1), { unknown: true })]) {
       const bad = fixture([error]); try { await bad.run(mode); assert.equal(bad.calls.filter(Array.isArray).length, 1); } finally { bad.restore(); }
     }
   });
@@ -157,9 +200,9 @@ test('both visit entries retain stable business tags through real sanitization a
   assert.equal(business[0].businessFailureTag, business[3].businessFailureTag);
   assert.equal(business[2].businessFailureTag, business[5].businessFailureTag);
   assert.notEqual(business[0].businessFailureTag, business[2].businessFailureTag);
-  const sentinel = 'synthetic-sensitive-' + crypto.randomBytes(12).toString('hex');
+  const sentinel = `synthetic-sensitive-${  crypto.randomBytes(12).toString('hex')}`;
   const sensitiveKeys = ['code', 'token', 'password', 'auth', 'secret'];
-  const queryPrefix = '?' + new URLSearchParams({ token: '' }).toString();
+  const queryPrefix = `?${  new URLSearchParams({ token: '' }).toString()}`;
   // secret text follows the real privacy query redactor; other keys use the logger key rule.
   const sensitive = Object.fromEntries(sensitiveKeys.map(key => [key, key === 'secret' ? queryPrefix + sentinel : sentinel]));
   const payload = rows.map((row, index) => ({ ...row, diagnosticIndex: index, ...sensitive }));
@@ -193,15 +236,15 @@ test('both visit entries retain stable business tags through real sanitization a
   const output = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['-e', childSource, path.resolve(__dirname, '../src/services/logger.js')], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     let text = '';
-    const timer = setTimeout(() => { child.kill(); reject(Error('isolated logger timed out')); }, 8000);
+    const timer = setTimeout(() => { child.kill(); reject(new Error('isolated logger timed out')); }, 8000);
     child.stdout.on('data', chunk => { text += chunk; }); child.stderr.on('data', chunk => { text += chunk; });
     child.on('error', error => { clearTimeout(timer); reject(error); });
-    child.on('close', code => { clearTimeout(timer); if (code !== 0) reject(Error(`isolated logger exit ${code}`)); else resolve(text); });
+    child.on('close', code => { clearTimeout(timer); if (code !== 0) reject(new Error(`isolated logger exit ${code}`)); else resolve(text); });
     child.stdin.end(JSON.stringify(payload));
   });
   assert.equal(output.includes(sentinel), false, 'console must redact sensitive values');
   const logDir = path.resolve(logData, 'logs'); assert.equal(fs.realpathSync(logDir), logDir);
-  const contents = fs.readdirSync(logDir).filter(name => /^combined.*[.]log$/.test(name)).map(name => fs.readFileSync(path.join(logDir, name), 'utf8')).join('');
+  const contents = fs.readdirSync(logDir).filter(name => /^combined.*\.log$/.test(name)).map(name => fs.readFileSync(path.join(logDir, name), 'utf8')).join('');
   assert.equal(contents.includes(sentinel), false, 'files must redact sensitive values');
   const persisted = contents.trim().split('\n').map(line => JSON.parse(line)).map(row => row.meta || row).sort((a, b) => a.diagnosticIndex - b.diagnosticIndex);
   assert.equal(persisted.length, payload.length);
@@ -209,7 +252,7 @@ test('both visit entries retain stable business tags through real sanitization a
     const row = persisted[index];
     assert.equal(row.businessFailureTag, rows[index].businessFailureTag);
     for (const key of sensitiveKeys.filter(key => key !== 'secret')) assert.equal(row[key], '[REDACTED]');
-    assert.equal(row.secret, queryPrefix + '[REDACTED]');
+    assert.equal(row.secret, `${queryPrefix  }[REDACTED]`);
   }
 });
 

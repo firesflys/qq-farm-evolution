@@ -5,7 +5,8 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 const props = defineProps<{ automation: any, state: any, shops: Record<string, any>, loading: boolean, optionsError: string, saving: boolean, policyError: string }>()
 const emit = defineEmits<{ save: [policy: Record<string, any>], retryPolicy: [], load: [shopId: string, force?: boolean] }>()
 const draft = ref<Record<string, any>>({})
-watch(() => props.automation, (value) => {
+watch(() => props.automation?.revision, () => {
+  const value = props.automation
   draft.value = value ? { ...value.policy, smartFeed: value.policy.smartFeed === true, mallGift: value.policy.mallGift === true } : {}
 }, { immediate: true })
 const opened = ref(false)
@@ -121,14 +122,9 @@ const routineActions = [
           <input v-model="draft.enabled" class="automation-switch" type="checkbox" role="switch">
           <span>启用牧场自动化</span>
         </label>
-        <label class="automation-interval">
-          <span>整轮巡检间隔</span>
-          <input v-model.number="draft.intervalMinutes" type="number" min="2" max="60" required>
-          <span class="automation-unit">分钟</span>
-        </label>
       </div>
       <p class="automation-note">
-        自家项目轮流巡检。项目较多或请求预算不足时，实际轮巡时间会延长。
+        自家牧场跟随农场的随机巡查。动物生产、成熟或牧草即将耗尽时，「牧场」会提前到点检查。
       </p>
 
       <div class="automation-cards">
@@ -190,7 +186,7 @@ const routineActions = [
             </label>
           </div>
           <p class="automation-card-copy">
-            按动物占栏比例计算牧草目标储备。有缺口时先用库存，库存不足再用金券补购，无需填写预算。
+            有动物且牧草机用空时，按机器容量一次补满。库存不足会用可用金券补购，余额或商店额度不足时先投喂已有的牧草。
           </p>
           <p v-if="draft.smartFeed" class="automation-notice" role="status">
             库存补草规则暂停，指定购买牧草也会暂停。关闭智能供草可恢复已启用且配置完整的规则。
@@ -204,7 +200,7 @@ const routineActions = [
             </summary>
             <div class="automation-disclosure-content">
               <label class="automation-control">
-                <input v-model="draft.grassEnabled" type="checkbox"><span>使用库存自动补草</span>
+                <input v-model="draft.grassEnabled" type="checkbox"><span>牧草机用空后使用库存补草</span>
               </label>
               <div class="automation-grid">
                 <label class="automation-field"><span>每日最多使用</span><input v-model.number="draft.grassDailyLimit" type="number" min="0" max="1000000000" :required="draft.grassEnabled && !draft.smartFeed"></label>
@@ -223,11 +219,23 @@ const routineActions = [
           </label>
         </div>
         <p v-if="draft.sellProducts" class="automation-note">
-          收获后优先出售未锁定、售价已确认的产物，并为进行中的鸡蛋任务留出需要的数量。
+          收获后优先出售普通和巨大化产物，按每批未锁定库存的当前报价结算。可放养的幼崽和鸡蛋任务所需的数量会保留。
         </p>
         <p v-if="draft.friendSteal || draft.friendClean" class="automation-note">
-          好友牧场单独计时，每轮巡查一位好友并执行已开启的操作。沿用好友黑名单和静默时段。
+          好友清理与农场共用「帮助」时段。农场帮助经验满后，牧场仍会清理，所得牧场经验按本次清理回执记录。「偷产物」根据好友动物的生产时间和货架采摘延迟独立安排。成熟时间不可见时，牧场会择时分批探访。两项都遵守好友黑名单和静默时段。
         </p>
+        <details v-if="draft.friendSteal" class="automation-note">
+          <summary>好友产物复查时间（{{ automation.friendMaturities?.length || 0 }}）</summary>
+          <div v-for="row in automation.friendMaturities" :key="row.gid">
+            {{ row.name }} · {{ new Date(row.at).toLocaleString() }}
+          </div>
+          <p v-if="!automation.friendMaturities?.length">
+            尚未观察到可定时复查的产物。
+          </p>
+          <BaseButton type="button" size="sm" variant="text" :disabled="saving" @click="emit('retryPolicy')">
+            刷新复查时间
+          </BaseButton>
+        </details>
       </fieldset>
 
       <div class="automation-rule-list">
@@ -241,7 +249,7 @@ const routineActions = [
               <label class="automation-control"><input v-model="draft.placeEnabled" type="checkbox"><span>使用库存自动放养</span></label>
               <label class="automation-field"><span>放养幼崽</span>
                 <select :value="draft.cubId" @change="changeCub(($event.target as HTMLSelectElement).value)">
-                  <option value="">{{ cubChoices.length ? '选择幼崽' : (loading ? '正在读取幼崽…' : state ? '暂无可选幼崽' : '库存尚未读到') }}</option>
+                  <option value="">{{ cubChoices.length ? '选择幼崽' : (loading ? '正在读取幼崽…' : state ? '暂无可选幼崽' : '请刷新库存') }}</option>
                   <option v-if="draft.cubId && !selectedCub" :value="draft.cubId">已保存的幼崽（当前不可用）</option>
                   <option v-for="cub in cubChoices" :key="cub.id" :value="cub.id">{{ cub.name }} · 可用 {{ cub.count }}{{ cub.count === 0n ? '（补货后放养）' : '' }}</option>
                 </select>
@@ -251,7 +259,7 @@ const routineActions = [
               </p>
               <label class="automation-field"><span>栏舍</span>
                 <select v-model="draft.ranchId">
-                  <option value="">{{ rooms.length ? '选择栏舍' : state ? '没有匹配的已启用栏舍' : '栏舍尚未读到' }}</option>
+                  <option value="">{{ rooms.length ? '选择栏舍' : state ? '没有匹配的已启用栏舍' : '请刷新栏舍' }}</option>
                   <option v-if="draft.ranchId && !rooms.some((room: any) => room.id === draft.ranchId)" :value="draft.ranchId">已保存的栏舍（当前不可用）</option>
                   <option v-for="room in rooms" :key="room.id" :value="room.id">{{ room.name }} · {{ room.ranch.count }}/{{ room.ranch.capacity }}{{ room.ranch.count >= room.ranch.capacity ? '（已满）' : '' }}</option>
                 </select>
@@ -263,7 +271,7 @@ const routineActions = [
               <label class="automation-field"><span>商店</span><select :value="draft.shopId" @change="changeShop(($event.target as HTMLSelectElement).value)"><option value="5">幼崽商店</option><option value="6">饲料商店</option></select></label>
               <label class="automation-field"><span>商品</span>
                 <select :value="draft.goodsId" @change="changeGood(($event.target as HTMLSelectElement).value)">
-                  <option value="">{{ goods.length ? '选择商品' : loading ? '正在读取商品…' : catalogue ? '当前没有可购商品' : '商店尚未读到' }}</option>
+                  <option value="">{{ goods.length ? '选择商品' : loading ? '正在读取商品…' : catalogue ? '当前没有可购商品' : '请刷新商店' }}</option>
                   <option v-if="draft.goodsId && !selectedGood" :value="draft.goodsId">已保存的商品（当前不可用）</option>
                   <option v-for="good in goods" :key="good.id" :value="good.id">{{ good.reward.name }} · {{ good.price.name }} × {{ good.price.count }}</option>
                 </select>
@@ -297,7 +305,7 @@ const routineActions = [
                 <label class="automation-field"><span>每种幼崽至少保留</span><input v-model.number="draft.cubReserve" type="number" min="0" max="1000000000" required></label>
               </template>
               <template v-if="manualPurchase || (draft.buyEnabled && feedPurchaseOwned)">
-                <label class="automation-field"><span>允许消耗的货币</span><select v-model="draft.currencyId"><option v-if="!state?.currencies?.length" :value="draft.currencyId">余额尚未读到</option><option v-for="coin in state?.currencies || []" :key="coin.id" :value="coin.id" :disabled="fixedPurchase && !!selectedGood && coin.id !== selectedGood.price.id">{{ coin.name }} · 可用 {{ coin.available }}</option></select></label>
+                <label class="automation-field"><span>允许消耗的货币</span><select v-model="draft.currencyId"><option v-if="!state?.currencies?.length" :value="draft.currencyId">请刷新余额</option><option v-for="coin in state?.currencies || []" :key="coin.id" :value="coin.id" :disabled="fixedPurchase && !!selectedGood && coin.id !== selectedGood.price.id">{{ coin.name }} · 可用 {{ coin.available }}</option></select></label>
                 <label class="automation-field"><span>每日最多花费</span><input v-model.number="draft.currencyDailyLimit" type="number" :min="manualStockBudget && draft.buyMissingCubs ? 1 : 0" max="1000000000" :required="manualPurchase"></label>
                 <label class="automation-field"><span>至少保留货币</span><input v-model.number="draft.currencyReserve" type="number" min="0" max="1000000000" :required="manualPurchase"></label>
               </template>
@@ -442,17 +450,12 @@ details[open] > summary .automation-chevron {
   border-radius: 12px;
   background: var(--surface-1, #fff);
 }
-.automation-interval,
 .automation-control {
   display: flex;
   min-height: 44px;
   align-items: center;
   gap: 9px;
 }
-.automation-interval input {
-  width: 66px;
-}
-.automation-unit,
 .automation-note {
   color: var(--automation-muted);
 }

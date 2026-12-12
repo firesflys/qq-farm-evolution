@@ -1,8 +1,9 @@
+import type { SellFruitScope } from '@/stores/setting'
 import type { Ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import api from '@/api'
-import { useSettingStore } from '@/stores/setting'
+import { normalizeSellFruitScope, useSettingStore } from '@/stores/setting'
 
 type AlertType = 'primary' | 'danger'
 
@@ -15,6 +16,7 @@ const defaultAutomation = {
   plant: false,
   task: false,
   dog_auto_feed: false,
+  dog_auto_supply: false,
   milk_tea_auto_rewards: false,
   milk_tea_auto_seeds: false,
   milk_tea_auto_work: false,
@@ -34,6 +36,7 @@ const defaultAutomation = {
     ticketDailyLimit: '0',
   },
   sell: false,
+  sell_fruit_scope: 'normal' as SellFruitScope,
   friend: false,
   farm_push: false,
   land_upgrade: false,
@@ -74,7 +77,7 @@ export function useAutomationSettings({
       fertilizer: 'normal',
     },
     autoAcceptFriendMinLevel: 0,
-    kickoutRelogin: { delayMinutes: 0, validUntil: '' },
+    kickoutRelogin: { delayMinutes: 0, validUntil: '', maxAttempts: 0 },
     fertilizerBuyOrganicCount: 10,
     fertilizerBuyOrganicThresholdHours: 10,
     fertilizerBuyNormalCount: 10,
@@ -146,6 +149,7 @@ export function useAutomationSettings({
           }
         : { ...defaultAutomation }
 
+      localAutomationSettings.value.automation.sell_fruit_scope = normalizeSellFruitScope(settings.value.automation?.sell_fruit_scope)
       localAutomationSettings.value.automation.fertilizer_land_types = normalizeFertilizerLandTypes(localAutomationSettings.value.automation.fertilizer_land_types)
       // 奶茶自主动作策略深拷贝兜底：旧配置无该对象时补推荐默认值
       const policyDefaults = defaultAutomation.milk_tea_seed_policy
@@ -169,6 +173,7 @@ export function useAutomationSettings({
       localAutomationSettings.value.kickoutRelogin = {
         delayMinutes: 0,
         validUntil: '',
+        maxAttempts: 0,
         ...(settings.value.kickoutRelogin || {}),
       }
       localAutomationSettings.value.fertilizerBuyOrganicCount = settings.value.fertilizerBuyOrganicCount ?? 10
@@ -203,8 +208,7 @@ export function useAutomationSettings({
     automationSaving.value = true
     try {
       localAutoCodeRefresh.value.intervalMinutes = normalizeAutoCodeRefreshInterval(localAutoCodeRefresh.value.intervalMinutes)
-      const fullSettings = {
-        ...settings.value,
+      const automationSettings = {
         automation: localAutomationSettings.value.automation,
         autoCodeRefresh: localAutoCodeRefresh.value,
         autoAcceptFriendMinLevel: localAutomationSettings.value.autoAcceptFriendMinLevel,
@@ -217,7 +221,7 @@ export function useAutomationSettings({
         goldenBugKeepCount: localAutomationSettings.value.goldenBugKeepCount,
         goldenBugRoundLimit: localAutomationSettings.value.goldenBugRoundLimit,
       }
-      const res = await settingStore.saveSettings(accountId, fullSettings, active)
+      const res = await settingStore.saveSettings(accountId, automationSettings, active)
       if (!active())
         return
       if (res.ok) {

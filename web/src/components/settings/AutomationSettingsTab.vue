@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import type { SellFruitScope } from '@/stores/setting'
 import { computed, ref } from 'vue'
+import ScheduledRipenCard from '@/components/settings/ScheduledRipenCard.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSelect from '@/components/ui/BaseSelect.vue'
@@ -11,8 +13,10 @@ interface AutomationSettings {
     harvest: boolean
     plant: boolean
     dog_auto_feed?: boolean
+    dog_auto_supply?: boolean
     task: boolean
     sell: boolean
+    sell_fruit_scope: SellFruitScope
     friend: boolean
     farm_push: boolean
     land_upgrade: boolean
@@ -39,6 +43,7 @@ interface AutomationSettings {
   kickoutRelogin: {
     delayMinutes: number
     validUntil: string
+    maxAttempts: number
   }
   fertilizerBuyOrganicCount: number
   fertilizerBuyOrganicThresholdHours: number
@@ -141,8 +146,33 @@ const mysteryShopSettingsVisible = ref(false)
         <BaseSwitch v-model="settings.automation.harvest" label="自动收菜" />
         <BaseSwitch v-model="settings.automation.plant" label="自动种菜" />
         <BaseSwitch v-model="settings.automation.task" label="自动做任务" />
-        <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗（不足 6 小时补 1 份现有狗粮）" />
-        <BaseSwitch v-model="settings.automation.sell" label="自动卖果实" />
+        <div class="min-w-0 space-y-2">
+          <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗（护卫不足 6 小时补 1 份背包狗粮）" />
+          <div v-if="settings.automation.dog_auto_feed" class="rounded-xl bg-amber-50 p-3 dark:bg-amber-900/20">
+            <BaseSwitch v-model="settings.automation.dog_auto_supply" label="无粮时用点券补购狗粮礼包" />
+            <p class="mt-1 text-xs text-amber-900 leading-relaxed dark:text-amber-200">
+              仅在护卫不足 6 小时且三种狗粮均用完时补购，每天最多 1 包，最多 33 点券，不使用钻石。
+            </p>
+          </div>
+        </div>
+        <div class="min-w-0">
+          <BaseSwitch v-model="settings.automation.sell" label="自动卖果实" />
+          <label v-if="settings.automation.sell" class="mt-2 block text-sm text-gray-700 dark:text-gray-200">
+            自动出售范围
+            <select
+              v-model="settings.automation.sell_fruit_scope"
+              aria-describedby="fruit-sale-scope-help"
+              class="mt-1 min-h-11 w-full border border-gray-300 rounded-md bg-white px-2 dark:border-gray-600 dark:bg-gray-800"
+            >
+              <option value="normal">仅普通果实</option>
+              <option value="golden">仅黄金果实</option>
+              <option value="both">普通和黄金果实</option>
+            </select>
+            <span id="fruit-sale-scope-help" class="mt-1 block text-xs text-gray-600 dark:text-gray-300">
+              选择包含黄金果实的范围后，符合出售条件的黄金果实会自动卖出换取金豆豆。
+            </span>
+          </label>
+        </div>
         <BaseSwitch v-model="settings.automation.friend" label="自动好友互动" />
         <BaseSwitch v-model="settings.automation.farm_push" label="推送触发巡田" />
         <BaseSwitch v-model="settings.automation.land_upgrade" label="自动升级土地" />
@@ -298,6 +328,15 @@ const mysteryShopSettingsVisible = ref(false)
               max="4320"
               placeholder="0=默认规则"
             />
+            <BaseInput
+              v-model.number="settings.kickoutRelogin.maxAttempts"
+              class="sm:w-40"
+              label="每日接管次数上限"
+              type="number"
+              min="0"
+              max="50"
+              placeholder="0=默认 5 次"
+            />
             <div class="flex flex-col gap-1">
               <label class="text-xs text-gray-500 dark:text-gray-400">设置有效期至（过期自动回退默认规则）</label>
               <input
@@ -334,6 +373,7 @@ const mysteryShopSettingsVisible = ref(false)
           <p class="text-xs text-gray-500 dark:text-gray-400">
             留空或填 0 用默认递增退避：5分钟 → 30分钟 → 1小时 → 3小时，当日最多自动接管 5 次。
             设置了延迟且在有效期内时，被顶号后固定按该延迟重登；有效期过了自动回退默认规则。
+            「每日接管次数上限」填 0 表示沿用默认 5 次，最大可调到 50 次，适合长时间无人值守的账号。
           </p>
         </div>
       </div>
@@ -495,17 +535,23 @@ const mysteryShopSettingsVisible = ref(false)
           </div>
         </div>
       </div>
+    </div>
 
-      <div class="flex justify-end gap-2 border-t pt-3 dark:border-gray-700">
-        <BaseButton
-          variant="primary"
-          size="sm"
-          :loading="saving"
-          @click="emit('save')"
-        >
-          {{ saveLabel }}
-        </BaseButton>
-      </div>
+    <ScheduledRipenCard
+      v-if="currentAccountId && !templateMode"
+      :key="String(currentAccountId)"
+      :account-id="String(currentAccountId)"
+    />
+
+    <div v-if="!loading && currentAccountId" class="flex justify-end gap-2 border-t pt-3 dark:border-gray-700">
+      <BaseButton
+        variant="primary"
+        size="sm"
+        :loading="saving"
+        @click="emit('save')"
+      >
+        {{ saveLabel }}
+      </BaseButton>
     </div>
   </div>
 </template>

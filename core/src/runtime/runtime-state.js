@@ -69,16 +69,20 @@ function createRuntimeState(deps) {
     /** 为指定账号构建配置快照 */
     function buildConfigSnapshotForAccount(accountId) {
         const account = store.getAccounts?.()?.accounts?.find(item => String(item.id) === String(accountId));
-        const clientVersion = store.getSystemConfig?.()?.clientVersion;
+        const clientVersion = require('./client-runtime-version').configuredClientVersion(account?.platform || 'qq', store.getSystemConfig?.());
         if (validClientVersion(clientVersion) && clientVersion !== lastClientVersion) { lastClientVersion = clientVersion; clientVersionRevision++; }
         const clientRuntime = account && validClientVersion(clientVersion) ? {
             schema: 1, accountId: String(accountId), platform: account.platform || 'qq', clientVersion,
             issuer: clientVersionIssuer, revision: clientVersionRevision,
         } : null;
+        const config = store.getConfigSnapshot(accountId);
         return {
             ...(clientRuntime ? { __clientRuntime: clientRuntime } : {}),
             automation: store.getAutomation(accountId),
-            requestPolicy: store.getConfigSnapshot(accountId).requestPolicy,
+            requestPolicy: config.requestPolicy,
+            stealDelaySeconds: config.stealDelaySeconds,
+            bagSeedSkip: config.bagSeedSkip,
+            shopWhenBagSeedsSkipped: config.shopWhenBagSeedsSkipped,
             plantingStrategy: store.getPlantingStrategy(accountId),
             preferredSeedId: store.getPreferredSeed(accountId),
             prioritize2x2Crops: store.getPrioritize2x2Crops(accountId),

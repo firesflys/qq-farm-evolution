@@ -145,6 +145,11 @@ function buildSettingsPayload(store, accountId, currentUser) {
     bagSeedKnownIds: Array.isArray(accountConfig.bagSeedKnownIds)
       ? accountConfig.bagSeedKnownIds
       : [],
+    bagSeedSkip:
+      accountId && typeof store.getBagSeedSkip === "function"
+        ? store.getBagSeedSkip(accountId)
+        : [],
+    shopWhenBagSeedsSkipped: accountConfig.shopWhenBagSeedsSkipped === true,
     bagSeedFallbackStrategy:
       accountId && typeof store.getBagSeedFallbackStrategy === "function"
         ? store.getBagSeedFallbackStrategy(accountId)

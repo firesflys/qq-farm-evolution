@@ -26,6 +26,17 @@ function gaussianInt(min, max) {
   return Math.min(hi, Math.max(lo, val));
 }
 
+// Farm and ranch keep separate deadlines; only the fallback interval is shared.
+function normalizeRediscoveryMinutes(value) {
+  const minutes = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
+  return minutes > 0 && Number.isSafeInteger(minutes) && Number.isSafeInteger(minutes * 60_000) ? minutes : null;
+}
+
+function stealRediscoveryDelayMs(randomInterval = gaussianInt, minutes = null) {
+  const fixed = normalizeRediscoveryMinutes(minutes);
+  return fixed === null ? randomInterval(5 * 60_000, 8 * 60_000) : fixed * 60_000;
+}
+
 function shuffleInPlace(arr) {
   const list = Array.isArray(arr) ? arr : [];
   for (let i = list.length - 1; i > 0; i--) {
@@ -124,11 +135,11 @@ function markOwnHarvestDueAt(ts) {
 }
 
 function ownHarvestIsDue(now = Date.now()) {
-  return require('../services/own-quiet-priority').isActive() || (ownHarvestDueAt > 0 && now >= ownHarvestDueAt);
+  return require('../services/own-priority-scope').isActive() || (ownHarvestDueAt > 0 && now >= ownHarvestDueAt);
 }
 
 function ownHarvestIsImminent(withinMs = 3000, now = Date.now()) {
-  return require('../services/own-quiet-priority').isActive() || (ownHarvestDueAt > 0 && ownHarvestDueAt - now <= withinMs);
+  return require('../services/own-priority-scope').isActive() || (ownHarvestDueAt > 0 && ownHarvestDueAt - now <= withinMs);
 }
 
 function getOwnHarvestDueAt() {
@@ -148,6 +159,8 @@ function isIdleQuiet(now = Date.now()) {
 module.exports = {
   randInt,
   gaussianInt,
+  stealRediscoveryDelayMs,
+  normalizeRediscoveryMinutes,
   shuffleInPlace,
   delayMsFromSeconds,
   humanPause,

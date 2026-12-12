@@ -1,11 +1,44 @@
-const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
+const { capturePanelAccess, getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
 const { getUpdateCatalog: readLocalUpdateCatalog } = require('../services/update-catalog');
+const { travelPanelError } = require('../services/operation-error-meta');
 const { createActivityReadCache } = require('./activity-read-cache');
 
 function registerAdminGameUpdateRoutes(context) {
   const { app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError } = context;
   const routeContext = { getAccountIdFromRequest, canAccessAccount };
   const panelReads = createActivityReadCache();
+  const actions = [
+    ['get', '/api/shop/rare', 'getRareSeedShop'],
+    ['post', '/api/shop/rare/policy', 'setRareSeedPolicy'],
+    ['get', '/api/activity/pet-travel', 'getPetTravel'],
+    ['get', '/api/activity/pet-travel/diaries', 'getPetDiaries'],
+    ['get', '/api/activity/pet-travel/friends', 'getTravelFriends'],
+    ['get', '/api/activity/pet-travel/cards', 'getTravelCards'],
+    ['post', '/api/activity/pet-travel/policy', 'setPetTravelPolicy'],
+    ['post', '/api/activity/pet-travel/action', 'runPetTravelAction'],
+  ];
+  for (const [verb, url, method] of actions) {
+    app[verb](url, async (req, res) => {
+      const id = getAuthorizedAccountId(req, res, routeContext);
+      if (!id) return;
+      if (!requireConnectedAccount(res, provider, id, '账号未连接，请先登录')) return;
+      const access = capturePanelAccess(context, req, id);
+      if (access.rejectChanged(res)) return;
+      try {
+        const args = verb === 'post' ? [req.body]
+          : method === 'getPetDiaries' ? [{ cursor: req.query?.cursor }]
+            : method === 'getTravelCards' ? [{ card: req.query?.card }] : [];
+        const result = await provider[method](id, ...args);
+        if (access.rejectChanged(res)) return;
+        return res.json({ ok: true, data: result });
+      } catch (error) {
+        if (access.rejectChanged(res)) return;
+        const detail = travelPanelError(error?.travelCode);
+        if (detail) return res.status(detail.status).json({ ok: false, code: error.travelCode, error: detail.message });
+        return sendProviderError(res, error);
+      }
+    });
+  }
   const panelScopes = new Map();
   for (const [kind, method] of [['dog-state', 'getDogReadPanel'], ['collection-state', 'getCollectionReadPanel']]) {
     app.get(`/api/activity/${kind}`, async (req, res) => {
@@ -13,7 +46,7 @@ function registerAdminGameUpdateRoutes(context) {
       if (!accountId) return;
       try {
         if (!requireConnectedAccount(res, provider, accountId, '账号未连接，暂时无法读取游戏状态')) return;
-        const scope = provider.getGamePanelReadScope(accountId), slot = `${kind}:${accountId}`, key = `${kind}:${scope}`;
+        const scope = provider.getGamePanelReadScope(accountId); const slot = `${kind}:${accountId}`; const key = `${kind}:${scope}`;
         const previous = panelScopes.get(slot);
         if (previous && previous !== key) panelReads.clear(previous);
         panelScopes.set(slot, key);

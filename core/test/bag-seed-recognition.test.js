@@ -66,7 +66,7 @@ test('plantFromBagSeeds plants seeds outside the priority list instead of droppi
     ],
   });
   require.cache[storePath] = mockModule(storePath, {
-    getBagSeedPriority: () => [20001],
+    getBagSeedSkip: () => [], getBagSeedPriority: () => [20001],
     getPlantOrderRandom: () => false,
     getPlantDelaySeconds: () => 0,
     getPrioritize2x2Crops: () => false,
@@ -547,6 +547,7 @@ test('乌云使坏瓶 5006 按快照登记,非种子只读展示且不新增使�
     logWarn: () => {},
   });
   require.cache[networkPath] = mockModule(networkPath, {
+    isConnected: () => true, getWs: () => 'fixture-socket',
     sendMsgAsync: async () => ({ body: Buffer.alloc(0) }),
     networkEvents: { emit: () => {} },
     getUserState: () => ({}),

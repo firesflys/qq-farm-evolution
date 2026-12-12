@@ -1,3 +1,4 @@
+const { isTerminalConnectionError, LOGIN_INIT_FAILED } = require('./connection-errors');
 const { createScheduler } = require('../services/scheduler');
 
 // 萌宠业务错误元数据校验（2026-09-20 跨 Worker 丢失修复）：
@@ -379,7 +380,7 @@ function createWorkerManager(deps) {
             return false;
         }
         if (workers[latest.id]) return false;
-        if (persistentMode) latest = deps.store.ensureAccountSessionMetadata(latest.id) || latest;
+        latest = deps.store?.ensureAccountSessionMetadata?.(latest.id) || latest;
 
         const startNotice = persistentMode
             ? (startOptions.adoptOnly === true ? '正在接管已有农场连接' : '正在初始化常驻账号管理')
@@ -404,7 +405,7 @@ function createWorkerManager(deps) {
         }
 
         // 注册 Worker 记录
-        workers[latest.id] = {
+        const worker = workers[latest.id] = {
             process: proc,
             status: null,
             logs: [],
@@ -429,18 +430,6 @@ function createWorkerManager(deps) {
             sessionFacts: null,
             lastPongAt: Date.now()
         };
-
-        // 发送启动配置（同上：用 latest 的 Code/平台，不用旧快照）
-        proc.send({
-            type: 'start',
-            config: { code: latest.code, platform: latest.platform }
-        });
-
-        // 发送配置快照
-        proc.send({
-            type: 'config_sync',
-            config: buildConfigSnapshotForAccount(latest.id)
-        });
 
         // 监听 Worker 消息：旧进程迟到消息不得作用于已换代的 Worker 记录
         proc.on('message', (msg) => {
@@ -512,6 +501,31 @@ function createWorkerManager(deps) {
                 delete workers[latest.id];
             }
         });
+
+        startOptions.onWorkerRegistered?.(worker);
+        try {
+            proc.send({ type: 'start', config: { code: latest.code, platform: latest.platform } });
+            proc.send({ type: 'config_sync', config: buildConfigSnapshotForAccount(latest.id) });
+        } catch (error) {
+            if (!startOptions.onWorkerRegistered) throw error;
+            if (proc.persistentSession || workers[latest.id] !== worker || worker.stopping) return false;
+            // The scan owns this child. Wait for its actual exit before recovery can start another.
+            worker.stopping = true;
+            return new Promise(resolve => {
+                const finish = () => {
+                    clearTimeout(timer);
+                    proc.removeListener('exit', finish);
+                    resolve(false);
+                };
+                const timer = setTimeout(finish, 1000);
+                proc.once('exit', finish);
+                try {
+                    const terminated = proc.kill();
+                    if (terminated === false) finish();
+                    else if (terminated?.then) Promise.resolve(terminated).catch(finish);
+                } catch { finish(); }
+            });
+        }
 
         // 每次启动/重启后重新武装微信凭据保活。stopWorker 会清理旧任务，
         // 因此必须由新 Worker 生命周期重新建立，避免重启一次后保活永久消失。
@@ -634,6 +648,15 @@ function createWorkerManager(deps) {
         const wrk = workers[accountId];
         if (!wrk) return;
 
+        if (msg.type === 'linked_planting_reminder') {
+            require('../services/linked-planting-reminder').relayPlantingReminder(String(accountId), msg, workers);
+            return;
+        }
+        if (msg.type === 'linked_harvest_ready' || msg.type === 'linked_harvest_actor') {
+            try { require('../services/linked-harvest').relayLinkedHarvest(String(accountId), msg, workers); }
+            catch { /* A missing binding or stopping worker leaves the small account waiting. */ }
+            return;
+        }
         if (msg.type === 'status_sync') {
             // 状态同步
             wrk.status = normalizeStatusForPanel(msg.data, accountId, wrk.name);
@@ -765,6 +788,11 @@ function createWorkerManager(deps) {
             const message = msg.message || '';
             wrk.wsError = { code, message, at: Date.now() };
 
+            if (code === LOGIN_INIT_FAILED) {
+                addAccountLog('login_init_failed', '登录会话初始化失败，账号已停止', accountId, wrk.name);
+                stopWorkerForRecovery(accountId);
+                return;
+            }
             // Code 400 = 登录失效
             if (code === 400) {
                 addAccountLog('ws_400', `账号 ${  wrk.name  } 登录失效，请更新 Code`,
@@ -785,6 +813,11 @@ function createWorkerManager(deps) {
         } else if (msg.type === 'account_kicked') {
             // 被踢下线
             const reason = msg.reason || '未知';
+            if (require('./client-runtime-version').isVersionKickout(msg.code, reason)) {
+                addAccountLog('client_update_required', '客户端版本过低，已停止账号，请更新后再启动', accountId, wrk.name);
+                stopWorkerForRecovery(accountId);
+                return;
+            }
             const actualStart = wrk.sessionFacts?.game?.firstLoginReadyAt || wrk.startedAt;
             const sessionMs = actualStart ? Date.now() - actualStart : 0;
             log('系统', `账号 ${  wrk.name  } 被踢下线，已自动停止账号`, {
@@ -832,7 +865,7 @@ function createWorkerManager(deps) {
         } else if (msg.type === 'client_version_update') {
             const clientVersion = cleanText(msg.clientVersion);
             if (clientVersion && typeof updateSystemClientVersion === 'function') {
-                const changed = updateSystemClientVersion(clientVersion);
+                const changed = updateSystemClientVersion(clientVersion, findAccount(accountId)?.platform);
                 if (changed) {
                     log('系统', `已根据服务端 WebSocket 回包更新游戏版本: ${clientVersion}`, {
                         accountId: String(accountId), accountName: wrk.name
@@ -962,13 +995,21 @@ function createWorkerManager(deps) {
         const current = workers[accountId];
         if (current && (current.sessionFacts?.host?.hostId !== event.hostId
             || current.sessionFacts?.game?.connectionEpoch !== event.connectionEpoch)) return;
-        if (event.kind === 'kickout' || event.kind === 'reconnect_failed' || (event.kind === 'ws_error' && event.code === 400)) {
-            const message = event.kind === 'kickout' ? { type: 'account_kicked', reason: event.reason || '未知' }
-                : event.kind === 'ws_error' ? { type: 'ws_error', code: 400, message: '' }
+        if (event.kind === 'kickout' || event.kind === 'reconnect_failed' || (event.kind === 'ws_error' && isTerminalConnectionError(event.code))) {
+            const message = event.kind === 'kickout' ? { type: 'account_kicked', code: event.code, reason: event.reason || '未知' }
+                : event.kind === 'ws_error' ? { type: 'ws_error', code: event.code, message: '' }
                     : { type: 'ws_reconnect_failed', reason: '网络连接多次重试失败' };
             message.sessionEvidence = event;
             if (current) handleWorkerMessage(accountId, message);
-            else if (event.kind === 'kickout' || event.kind === 'reconnect_failed') {
+            else if (event.kind === 'ws_error' && event.code === LOGIN_INIT_FAILED) {
+                stopAccountRefresh?.(accountId);
+                addAccountLog('login_init_failed', '登录会话初始化失败，账号已停止', accountId, account.name);
+            } else if (event.kind === 'kickout' || event.kind === 'reconnect_failed') {
+                if (event.kind === 'kickout' && require('./client-runtime-version').isVersionKickout(event.code, event.reason)) {
+                    stopAccountRefresh?.(accountId);
+                    addAccountLog('client_update_required', '客户端版本过低，请更新后再启动', accountId, account.name);
+                    return;
+                }
                 const reason = event.kind === 'kickout' ? `kickout:${  event.reason || '未知'}` : 'ws_reconnect_failed:replayed';
                 addAccountLog(event.kind === 'kickout' ? 'kickout_stop' : 'ws_reconnect_failed',
                     '已恢复管理停机期间的真实连接事件', accountId, account.name, { reason: event.reason, sessionEvidence: event });
