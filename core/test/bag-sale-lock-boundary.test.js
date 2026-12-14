@@ -16,6 +16,7 @@ process.env.FARM_DATA_DIR = testDir;
 process.env.FARM_LOG_DIR = path.join(testDir, 'logs');
 test.after(() => fs.rmSync(testDir, { recursive: true, force: true }));
 const config = require('../src/config/gameConfig');
+const settings = require('../src/models/store');
 const proto = require('../src/utils/proto');
 const { types } = proto;
 const uidA = '9007199254740993';
@@ -27,60 +28,55 @@ const stock = (id, uid, count = '5', flags = {}) => ({ id, uid, count, ...flags 
 function source(file) {
   return fs.readFileSync(file, 'utf8');
 }
-function evaluate(file, mocks, env, bridge, clock) {
+function evaluate(file, mocks, env, bridge, clock, platform) {
   const module = { exports: {} };
   const nativeRequire = createRequire(file);
   vm.compileFunction(source(file), ['require', 'module', 'exports', 'process', 'globalThis', 'Date'], { filename: file })(
     name => Object.hasOwn(mocks, name) ? mocks[name] : nativeRequire(name),
-    module, module.exports, { env }, bridge, clock,
+    module, module.exports, { env, platform }, bridge, clock,
   );
   return module.exports;
 }
-function fixture(t, bag) {
+function fixture(t, bag, platform = process.platform) {
   const dir = fs.mkdtempSync(path.join(testDir, 'account-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const env = { ...process.env, FARM_ACCOUNT_ID: 'synthetic-bag', FARM_SESSION_BUSINESS: '', FARM_DATA_DIR: dir };
-  const state = { bag, ws: {}, epoch: 1, loginEpoch: 1, now: 100_000, wallet: { gid: 91, gold: 100 }, calls: [], sells: [], logs: [] };
+  const state = { bag, ws: {}, epoch: 1, loginEpoch: 1, now: 100_000, wallet: { gid: 91, gold: 100 }, enabled: true, calls: [], sells: [], logs: [], saleEvents: [], saleScopes: [] };
   const bridge = { __farmSessionBridge: { readFacts: () => ({ game: { connectionEpoch: state.epoch, loginEpoch: state.loginEpoch } }) } };
   const clock = class extends Date { static now() { return state.now; } };
-  const bagReply = Object.create(types.BagReply);
-  bagReply.decode = (body) => {
-    const reply = types.BagReply.decode(body);
-    // These flags are injected at the decoded boundary. They say nothing about
-    // the fields present on the legacy Bag wire.
-    if (reply.item_bag) reply.item_bag.items.forEach((row, index) => {
-      for (const field of ['locked', 'is_locked']) {
-        if (Object.hasOwn(state.decodedBag[index], field)) row[field] = state.decodedBag[index][field];
-      }
-    });
-    return reply;
-  };
   const network = {
     getWs: () => state.ws, isConnected: () => Boolean(state.ws), getUserState: () => state.wallet,
     networkEvents: new EventEmitter(),
-    async sendMsgAsync(service, method, request) {
+    async sendMsgAsync(service, method, request, _timeout, options) {
       assert.equal(service, 'gamepb.itempb.ItemService');
       state.calls.push(method);
       if (method === 'Bag') {
         if (state.readGate) await state.readGate;
-        state.decodedBag = state.bag;
-        return { body: types.BagReply.encode({ item_bag: { items: state.bag } }).finish() };
+        const items = state.bag.map(row => Object.hasOwn(row, 'locked') ? { ...row, is_locked: row.locked } : row);
+        return { body: types.BagReply.encode({ item_bag: { items } }).finish() };
       }
       assert.equal(method, 'Sell');
+      state.saleScopes.push(options?.automaticFruitSaleScope);
       const { items } = types.SellRequest.decode(request);
       const wallet = state.wallet;
       state.sells.push(items.map(row => ({ id: Number(row.id), uid: String(row.uid), count: String(row.count) })));
       if (state.onSell) await state.onSell();
       if (state.badReply) return { body: Buffer.alloc(0) };
-      wallet.gold += 10;
+      if (!state.saleRewards) wallet.gold += 10;
       const soldItems = state.sellReplyUid === undefined
         ? items : items.map(item => ({ ...item, uid: state.sellReplyUid }));
       if (state.extraSaleRow) soldItems.push(state.extraSaleRow);
-      return { body: types.SellReply.encode({ sell_items: soldItems, get_items: [{ id: 1001, count: 10 }] }).finish() };
+      return { body: types.SellReply.encode({ sell_items: soldItems, get_items: state.saleRewards || [{ id: 1001, count: 10 }] }).finish() };
     },
   };
+  network.networkEvents.on('sell', event => state.saleEvents.push(event));
   const gameConfig = {
     ...config,
+    getItemById(id) {
+      const info = config.getItemById(id);
+      // Exercise the material lease for an otherwise eligible synthetic quote.
+      return state.materialGate && Number(id) === 40021 ? { ...info, sell_cond: null, sells: '1001:1' } : info;
+    },
     getPlantByFruitId(id) {
       // Force a golden Plant mapping to exercise the explicit type-17 guard.
       return Number(id) === 1040530 ? { id: 530 } : config.getPlantByFruitId(id);
@@ -88,30 +84,131 @@ function fixture(t, bag) {
   };
   const utils = require('../src/utils/utils');
   const record = (_tag, message, meta) => state.logs.push({ message, ...meta });
+  const journalFs = Object.create(fs);
+  journalFs.openSync = (file, flags, mode) => {
+    if (platform === 'win32' && fs.existsSync(file) && fs.statSync(file).isDirectory())
+      throw Object.assign(new Error('fixture: cannot flush directory'), { code: 'EPERM' });
+    return fs.openSync(file, flags, mode);
+  };
+  journalFs.renameSync = (from, to) => {
+    fs.renameSync(from, to);
+    state.onJournalWrite?.();
+  };
   const mocks = {
-    '../utils/network': network, '../utils/proto': { types: { ...types, BagReply: bagReply } },
+    'node:fs': journalFs,
+    '../utils/network': network, '../utils/proto': proto,
     '../config/gameConfig': gameConfig, '../config/runtime-paths': { getDataDir: () => dir },
-    '../models/store': { isAutomationOn: flag => flag === 'sell' },
+    '../models/store': {
+      isAutomationOn: flag => flag === 'sell' && state.enabled,
+      getPauseRemainMs: () => state.pause || 0,
+      getSellFruitScope: () => {
+        settings.applyConfigSnapshot({ automation: { sell_fruit_scope: state.scope } }, { accountId: 'synthetic-bag', persist: false });
+        return settings.getSellFruitScope('synthetic-bag');
+      },
+    },
     '../utils/utils': { ...utils, log: record, logWarn: record, sleep: async ms => { state.now += ms; } },
     './status': { updateStatusGold() {} }, './stats': { recordOperation() {} },
-    './milk-tea-activity': { withMilkTeaMaterialSale: async (_items, send) => send() },
+    './milk-tea-activity': { withMilkTeaMaterialSale: async (_items, send) => {
+      if (state.materialGate) await state.materialGate();
+      return send();
+    } },
   };
   function reload() {
-    const files = ['warehouse', 'manual-commerce'].map(name => path.join(root, 'core/src/services', `${name}.js`));
-    let manual;
-    const warehouse = evaluate(files[0], { ...mocks, './manual-commerce': new Proxy({}, { get: (_, key) => manual[key] }) }, env, bridge, clock);
-    manual = evaluate(files[1], { ...mocks, './warehouse': warehouse }, env, bridge, clock);
+    const scoped = { ...mocks };
+    const load = name => evaluate(path.join(root, 'core/src/services', `${name}.js`), scoped, env, bridge, clock, platform);
+    scoped['./commerce-ledger'] = load('commerce-ledger');
+    scoped['./bag-sale'] = load('bag-sale');
+    scoped['./bag-reader'] = load('bag-reader');
+    const warehouse = load('warehouse');
+    scoped['./warehouse'] = warehouse;
+    scoped['./dog-feeding'] = load('dog-feeding');
+    const manual = load('manual-commerce');
     return { warehouse, manual };
   }
   const services = reload();
   function claims(account = services.manual.commerceAccountKey()) {
     const file = path.join(dir, 'manual-commerce', `${account}.json`);
-    return JSON.parse(fs.readFileSync(file, 'utf8')).targets;
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).targets : {};
   }
   return { state, reload, claims, ...services };
 }
 
 test.before(() => proto.loadProto());
+
+test('the game wire lock flag survives Bag decoding, including explicit false and absence', () => {
+  const decode = (flag) => {
+    const item = Buffer.from([8, 194, 184, 2, 16, 5, 48, 42, ...flag]);
+    return types.BagReply.decode(Buffer.concat([Buffer.from([10, item.length + 2, 10, item.length]), item])).item_bag.items[0];
+  };
+  const { bagItemQuote } = require('../src/services/manual-commerce');
+  assert.equal(bagItemQuote(40002, [decode([72, 1])]).stacks[0].locked, true);
+  assert.equal(Object.hasOwn(decode([]), 'is_locked'), false);
+  const open = decode([72, 0]);
+  assert.equal(Object.hasOwn(open, 'is_locked'), true);
+  assert.equal(open.is_locked, false);
+});
+
+test('ordinary fruit sales skip a locked stack and confirm every eligible stack of the same fruit', async t => {
+  const f = fixture(t, [stock(40002, uidA, '5', { is_locked: true }), stock(40002, uidB), stock(40002, uidC, '8')]);
+  const detail = await f.warehouse.getBagDetail();
+  assert.equal(detail.originalItems.find(row => row.uidDec === uidA).locked, true);
+  await assert.rejects(f.manual.guardedBagSale({
+    items: [stock(40002, uidA)], operationId: 'synthetic_manual_locked',
+    quotes: { 40002: detail.items.find(row => row.id === 40002).saleQuoteFingerprint },
+  }), { code: 'COMMERCE_STALE' });
+  assert.equal(f.state.sells.length, 0);
+  f.state.sellReplyUid = '0';
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[stock(40002, uidB)], [stock(40002, uidC, '8')]]);
+  assert.deepEqual(f.claims(), {});
+});
+
+test('a proven unsent manual sale releases the stack for a new manual confirmation', async t => {
+  const f = fixture(t, [stock(40002, uidA)]);
+  const detail = await f.warehouse.getBagDetail();
+  const request = { items: [stock(40002, uidA)], operationId: 'synthetic_unsent_sale',
+    quotes: { 40002: detail.items[0].saleQuoteFingerprint } };
+  f.state.onSell = () => { throw Object.assign(new Error('fixture'), { isSessionAuthorityRejection: true }); };
+  await assert.rejects(f.manual.guardedBagSale(request), { code: 'COMMERCE_PAUSED' });
+  assert.deepEqual(f.claims(), {});
+  f.state.onSell = null;
+  await f.manual.guardedBagSale(request);
+  assert.deepEqual(f.state.sells.at(-1), [stock(40002, uidA)]);
+});
+
+test('a Windows sale saves its declaration and receipt without flushing a directory handle', async t => {
+  const f = fixture(t, [stock(40002, uidA)], 'win32');
+  const detail = await f.warehouse.getBagDetail();
+  const request = { items: [stock(40002, uidA)], operationId: 'windows_sale_fixture',
+    quotes: { 40002: detail.items[0].saleQuoteFingerprint } };
+  await f.manual.guardedBagSale(request);
+  assert.equal((await f.reload().manual.guardedBagSale(request)).replayed, true);
+  assert.equal(f.state.sells.length, 1);
+  assert.deepEqual(f.claims(), {});
+});
+
+test('the bag sale route returns the worker rejection reason and leaves unexpected exceptions as server errors', async () => {
+  const { registerAdminBagRoutes } = require('../src/controllers/admin-bag-routes');
+  const { applyOperationErrorMeta } = require('../src/services/operation-error-meta');
+  const handlers = {};
+  let failure;
+  registerAdminBagRoutes({ app: { get() {}, post(path, handler) { handlers[path] = handler; } },
+    getAccountIdFromRequest: () => 'fixture', canAccessAccount: () => true,
+    provider: { sellItems: async () => { throw failure; } },
+    sendProviderError: (res, error) => res.status(500).json({ ok: false, error: error.message }),
+  });
+  for (const [meta, expected] of [[{ bagSaleCode: 'COMMERCE_QUOTE_CHANGED' }, 409],
+    [{ bagSaleCode: 'COMMERCE_NOT_SELLABLE' }, 422], [{ bagSaleCode: 'COMMERCE_PERSIST' }, 503],
+    [{ bagSaleCode: 'arbitrary' }, 500], [{ bagSaleCode: 'COMMERCE_BUSY', unknown: true }, 500]]) {
+    failure = new Error('fixture sale reason');
+    applyOperationErrorMeta(failure, meta);
+    const res = { status(code) { this.code = code; return this; }, json(value) { this.body = value; } };
+    await handlers['/api/bag/sell']({ body: { items: [stock(40002, uidA)] } }, res);
+    assert.equal(res.code, expected);
+    assert.equal(res.body.error, failure.message);
+    assert.equal(res.body.code, expected === 500 ? undefined : meta.bagSaleCode);
+  }
+});
 
 test('mixed exact lock rejection sends one batch and reuses the latest lock cooldown across fresh triggers', async (t) => {
   const f = fixture(t, [stock(40001, uidA), stock(40002, uidB)]);
@@ -548,4 +645,155 @@ test('BagPanel ignores an already-submitted confirmation response after unmount'
   assert.equal(f.panel.saleSelection, null);
   assert.deepEqual(f.toasts, []);
   assert.equal(f.calls.filter(([type]) => type === 'refresh').length, 1);
+});
+
+test('automatic scope selects exact real-catalog stacks and displays receipt gold beans as gold beans', async t => {
+  const normal = stock(40001, uidA, '8');
+  const golden = stock(1040525, uidB, '9007199254740995');
+  assert.equal(config.getPlantByFruitId(golden.id), undefined, 'golden eligibility uses the registered item and quote');
+  for (const [scope, expected] of [[undefined, [normal]], ['invalid', [normal]], ['normal', [normal]],
+    ['golden', [golden]], ['both', [normal, golden]]]) {
+    const f = fixture(t, [normal, golden,
+      stock(1046038, '1'), stock(1040530, '2', '5', { locked: true }),
+      stock(1040526, '3'), stock(1040526, '3'),
+      stock(1049999, '4'), stock(204003, '5'), stock(204005, '6'), stock(7001, '7'),
+      stock(40529, '8'), stock(204011, '9'), stock(1032, '10')]);
+    f.state.scope = scope;
+    const includesGolden = expected.includes(golden);
+    const includesOrdinary = expected.includes(normal);
+    f.state.saleRewards = [
+      ...(includesOrdinary ? [{ id: 1001, count: 17 }] : []),
+      ...(includesGolden ? [{ id: 1005, count: '9007199254740993' }, { id: 1005, count: 7 }] : []),
+    ];
+    await f.warehouse.sellAllFruits();
+    assert.deepEqual(f.state.sells, [expected], String(scope));
+    assert.deepEqual(f.state.calls, ['Bag', 'Sell'], String(scope));
+    assert.deepEqual(f.state.saleScopes, [scope === 'golden' || scope === 'both' ? scope : 'normal']);
+    const log = f.state.logs.at(-1);
+    assert.equal(log.event, 'sell_success');
+    assert.equal(log.gold, includesOrdinary ? 17 : 0);
+    assert.equal(f.state.wallet.gold, includesOrdinary ? 117 : 100);
+    if (includesGolden) {
+      const today = require('../src/services/automation-observability').actionFromLog(log.message, log);
+      assert.match(today.message, /9007199254741000 金豆豆/);
+      assert.equal(f.state.saleEvents[0].goldBean, '9007199254741000');
+      assert.equal(f.state.saleEvents[0].gold, includesOrdinary ? 17 : 0);
+    }
+  }
+});
+
+test('automatic sale abandons an outdated Bag or material wait without claiming unsent stacks', async t => {
+  for (const [change, gate] of [[{ scope: 'both' }, 'read'], [{ enabled: false }, 'read'],
+    [{ scope: 'golden' }, 'material'], [{ pause: 5000 }, 'material'], [{ ws: {} }, 'material']]) {
+    const f = fixture(t, [stock(40021, uidA), stock(1040530, uidB)]);
+    f.state.scope = gate === 'material' ? 'both' : 'normal';
+    let release;
+    let started;
+    const pending = new Promise(resolve => { release = resolve; });
+    const materialStarted = new Promise(resolve => { started = resolve; });
+    if (gate === 'read') f.state.readGate = pending;
+    else f.state.materialGate = () => { started(); return pending; };
+    const selling = f.warehouse.sellAllFruits();
+    if (gate === 'material') await Promise.race([materialStarted, selling.then(() => assert.fail('expected the material guard to wait'))]);
+    Object.assign(f.state, change);
+    release();
+    await selling;
+    assert.deepEqual(f.state.calls, ['Bag']);
+    assert.deepEqual(f.claims(), {});
+  }
+});
+
+test('an in-flight Sell can settle but a changed scope cancels its later batches', async t => {
+  const first = stock(1040530, uidA);
+  const second = stock(1040530, uidB);
+  const f = fixture(t, [first, second]);
+  f.state.scope = 'both';
+  f.state.saleRewards = [{ id: 1005, count: 5 }];
+  f.state.onSell = () => { f.state.scope = 'golden'; };
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[first]]);
+  assert.deepEqual(f.state.calls, ['Bag', 'Sell']);
+  assert.deepEqual(f.claims(), {});
+});
+
+test('golden sell_items confirmation records the operation even without a currency receipt', async t => {
+  const f = fixture(t, [stock(1040530, uidA)]);
+  f.state.scope = 'golden';
+  f.state.saleRewards = [];
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.calls, ['Bag', 'Sell']);
+  assert.equal(f.state.wallet.gold, 100);
+  const log = f.state.logs.at(-1);
+  const today = require('../src/services/automation-observability').actionFromLog(log.message, log);
+  assert.match(today.message, /金豆豆收益待确认/);
+
+  const worker = source(path.join(root, 'core/src/core/worker.js'));
+  const start = worker.indexOf('function bindWorkerReadyEvents() {');
+  const end = worker.indexOf('    // 收获后自动出售', start);
+  assert.ok(start >= 0 && end > start);
+  const networkEvents = new EventEmitter();
+  const operations = [];
+  const bind = vm.compileFunction(`let onSellGain; ${worker.slice(start, end)}}\nbindWorkerReadyEvents();`, ['networkEvents', 'recordOperation']);
+  bind(networkEvents, (...args) => operations.push(args));
+  networkEvents.emit('sell', f.state.saleEvents[0]);
+  networkEvents.emit('sell', { gold: 0, count: 2 });
+  assert.deepEqual(operations, [['sell', 5]]);
+});
+
+test('a range change at the guarded write boundary releases the proven-unsent declaration', async t => {
+  const f = fixture(t, [stock(1040530, uidA)]);
+  f.state.scope = 'golden';
+  f.state.onJournalWrite = () => { f.state.scope = 'normal'; };
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.calls, ['Bag']);
+  assert.deepEqual(f.claims(), {});
+  f.state.onJournalWrite = null;
+  f.state.scope = 'golden';
+  f.state.saleRewards = [{ id: 1005, count: 5 }];
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[stock(1040530, uidA)]]);
+});
+
+test('背包面板切换玩家、连接和登录代次时必须抛弃旧余额，不能把旧请求留给新面板', async t => {
+  for (const change of ['owner', 'socket', 'connection', 'login']) {
+    const f = fixture(t, [stock(40001, uidA)]);
+    const old = await f.warehouse.getBagForPanel();
+    const move = () => {
+      if (change === 'owner') f.state.wallet.gid++;
+      if (change === 'socket') f.state.ws = {};
+      if (change === 'connection') f.state.epoch++;
+      if (change === 'login') f.state.loginEpoch++;
+    };
+    move();
+    f.state.bag = [stock(40002, uidB)];
+    const now = await f.warehouse.getBagForPanel();
+    assert.notEqual(now, old, change);
+    assert.equal(Number(f.warehouse.getBagItems(now)[0].id), 40002);
+    f.warehouse.invalidatePanelBagCache();
+    let release;
+    f.state.readGate = new Promise(resolve => { release = resolve; });
+    const prior = f.warehouse.getBagForPanel();
+    await Promise.resolve();
+    move();
+    f.state.readGate = null;
+    f.state.bag = [stock(40003, uidC)];
+    const after = await f.warehouse.getBagForPanel();
+    release();
+    await assert.rejects(prior, /账号连接已变更/);
+    assert.equal(await f.warehouse.getBagForPanel(), after);
+    assert.equal(f.state.calls.length, 4);
+  }
+});
+
+test('a sale receipt cannot overwrite a newer live balance or count unrelated income', async t => {
+  for (const liveGold of [0, 60, 117, 195]) {
+    const f = fixture(t, [stock(40001, uidA, '8')]);
+    f.state.saleRewards = [{ id: 1001, count: 17 }];
+    f.state.onSell = () => { f.state.wallet.gold = liveGold; };
+    await f.warehouse.sellAllFruits();
+    assert.equal(f.state.wallet.gold, liveGold);
+    assert.equal(f.state.saleEvents.length, 1);
+    assert.equal(f.state.saleEvents[0].gold, 17);
+    assert.deepEqual(f.state.calls, ['Bag', 'Sell']);
+  }
 });

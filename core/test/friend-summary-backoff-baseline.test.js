@@ -176,7 +176,7 @@ function makeHarness(t, options = {}) {
     'services/friend-self-echo': { recordLandsBaseline: () => {} },
   })) overrides.set(path.join(root, 'core/src', `${rel  }.js`), exp);
   const modules = new Map();
-  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-visit', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
+  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-visit', 'friend-watchlist-state', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
   function load(file) {
     if (overrides.has(file)) return overrides.get(file);
     if (modules.has(file)) return modules.get(file).exports;
@@ -220,21 +220,26 @@ function workerEntry(h) {
   const b = h.behavior;
   const sandbox = { ...b, Date, Math, process: { env: { FARM_ACCOUNT_ID: 'synthetic-budget-account' } },
     unifiedSchedulerRunning: true, loginReady: true, friendSyncPaused: false, stealTaskRunning: false,
-    nextFarmRunAt: h.clock.now + 1e9, nextHelpRunAt: h.clock.now + 1e9, nextStealRunAt: h.clock.now,
-    STEAL_IDLE_MS: 60000, OWN_HARVEST_RESERVE_MS: 10000,
+    nextFarmRunAt: h.clock.now + 1e9, helpRetryAt: 0, nextHelpRunAt: h.clock.now + 1e9, nextStealRunAt: h.clock.now,
+    STEAL_REDISCOVERY_MAX_MS: 480000, OWN_HARVEST_RESERVE_MS: 10000,
     PRIORITY_SUMMARY_FLOOR_MIN_MS: 60000, PRIORITY_SUMMARY_FLOOR_MAX_MS: 120000,
     getPauseRemainMs: () => h.state.pause, markIdleQuietUntil: () => {}, pauseAceReports: () => {}, resumeAceReports: () => {},
     formatIdleRemain: String, log: () => {}, getAutomation: () => h.state.automation,
     ownHarvestDueAt: () => h.state.ownDue, armOwnHarvestGuard: () => {},
     nextScheduledStealAt: () => sandbox.nextStealRunAt,
-    getNextStealDueAtMs: () => h.orchestrator.getNextStealDueAtMs(),
+    hasPartialFriendStealTimes: h.orchestrator.hasPartialFriendStealTimes,
+    getNextFarmSummaryWakeAt: () => h.orchestrator.getNextFarmSummaryWakeAt(), getNextStealDueAtMs: () => h.orchestrator.getNextStealDueAtMs(),
     getNextWatchDueAt: h.watch.getNextWatchDueAt, getNextWatchlistStealDueAtMs: h.orchestrator.getNextWatchlistStealDueAtMs,
     mergeDueAt: require('../src/services/steal-schedule').mergeDueAt, armMaturitySentinel: () => {},
     stealRediscoveryDelayMs: () => 60000, checkFriends: h.orchestrator.checkFriends,
     isTransientNetworkError: () => false, runOwnHarvestStrike: async () => {},
     runFarmTick: async () => {}, runHelpTick: async () => {},
   };
-  return vm.runInNewContext(`${source.slice(from, to)  }\n;({runUnifiedTick,armStealWake,runStealTick})`, sandbox, { filename: 'worker.js#real-unified-scheduler' });
+  const checks = source.slice(source.indexOf('function helpExperienceCapped('), source.indexOf('function nextCheckStatus('));
+  const resolveDue = source.slice(source.indexOf('function resolveStealDueAt('), source.indexOf('function nextScheduledStealAt('));
+  return vm.runInNewContext(`${checks}
+${resolveDue}
+${source.slice(from, to)}\n;({runUnifiedTick,armStealWake,runStealTick})`, sandbox, { filename: 'worker.js#real-unified-scheduler' });
 }
 function dueFriend(gid, seconds, extra = {}) {
   return { gid, name: `合成好友${  gid}`, level: 10, plant: { ripe_time_sec: seconds, ...extra } };

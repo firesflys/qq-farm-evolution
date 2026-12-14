@@ -1,9 +1,11 @@
+const { isTerminalConnectionError } = require('./connection-errors');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { EventEmitter } = require('node:events');
 const { encode } = require('./session-codec');
 const { bindingIdentity } = require('./session-registry');
 const { sessionError } = require('./session-host-core');
 const { prepareClientRuntime, validClientVersion } = require('./client-runtime-version');
+const { LINKED_HARVEST_GUARD_VERSION } = require('./linked-account-wire');
 
 const STATS_METHODS = new Set(['recordOperation', 'recordTongQiGift', 'getTongQiGiftCount', 'getTongQiGiftLimit',
   'initStats', 'initStatsWithPersistence', 'updateStats', 'setInitialValues', 'recordGoldExp', 'resetSessionGains',
@@ -16,6 +18,9 @@ const NETWORK_READ_METHODS = new Set(['getWsErrorState', 'getAceStatus', 'getReq
 const STATS_READ_METHODS = new Set(['getTongQiGiftCount', 'getTongQiGiftLimit', 'getStats', 'getTodayKey', 'loadPersistedStats']);
 const GOVERNOR_READ_METHODS = new Set(['getRequestProfile', 'getBreakerState', 'urgentModeActive']);
 const MAINTENANCE = new Set(['gamepb.userpb.UserService.Login', 'gamepb.userpb.UserService.Heartbeat',
+  // 1.15+ 两段式登录：PlayerLogin 拿到账号信息后立即用 PlayerSceneLogin 进入农场场景，
+  // 两者都发生在业务就绪之前，必须与旧 Login 一样按连接维护放行。
+  'gamepb.userpb.UserService.PlayerLogin', 'gamepb.globalscenepb.GlobalSceneService.PlayerSceneLogin',
   'gamepb.acepb.AceService.AntiData']);
 
 async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaster = () => {} }) {
@@ -25,7 +30,7 @@ async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaste
   const utils = require('../utils/utils'); const proto = require('../utils/proto');
   const { CONFIG, updateRuntimeConfig } = require('../config/config');
   const clientRuntimeState = {};
-  const savedVersion = store.getSystemConfig?.()?.clientVersion;
+  const savedVersion = require('./client-runtime-version').configuredClientVersion(account.platform || 'qq', store.getSystemConfig?.());
   if (validClientVersion(savedVersion)) updateRuntimeConfig({ clientVersion: savedVersion });
   const authority = new AsyncLocalStorage(); const events = new EventEmitter();
   const expectedBinding = bindingIdentity(account); let stopped = false; let loginReady = false;
@@ -65,7 +70,7 @@ async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaste
   const originalEmit = network.networkEvents.emit;
   network.networkEvents.emit = function (name, ...args) {
     if (name === 'disconnect' || name === 'kickout' || name === 'reconnect_failed') loginReady = false;
-    if (name === 'kickout' || name === 'reconnect_failed' || (name === 'ws_error' && Number(args[0]?.code) === 400)) terminationPending = true;
+    if (name === 'kickout' || name === 'reconnect_failed' || (name === 'ws_error' && isTerminalConnectionError(args[0]?.code))) terminationPending = true;
     const result = originalEmit.call(this, name, ...args);
     emit(name, args); return result;
   };
@@ -73,6 +78,7 @@ async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaste
     const socket = network.getWs();
     if (socket && socket !== lastSocket) { lastSocket = socket; connectionEpoch++; }
     return { connectionEpoch, loginEpoch, configRevision, loginReadyAt, firstLoginReadyAt, loginCredentialGeneration,
+      linkedHarvestGuardVersion: LINKED_HARVEST_GUARD_VERSION,
       requestPolicy: { supported: true, ...governor.getRequestProfile().policy },
       clientVersion: CONFIG.clientVersion, platform: CONFIG.platform,
       sessionGeneration: account.sessionGeneration, connected: loginReady && network.isConnected(),
@@ -99,11 +105,17 @@ async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaste
     return { ...config, __revision: configRevision };
   }
   async function request(args, assertSend) {
-    assertBinding();
-    if (!loginReady) throw sessionError('SESSION_GAME_NOT_READY');
-    if (!args || typeof args.service !== 'string' || typeof args.method !== 'string'
-      || !(args.body instanceof Uint8Array)) throw sessionError('SESSION_REQUEST_INVALID');
-    if (args.configRevision !== configRevision) throw sessionError('SESSION_CONFIG_CHANGED');
+    try {
+      assertBinding();
+      if (!loginReady) throw sessionError('SESSION_GAME_NOT_READY');
+      if (!args || typeof args.service !== 'string' || typeof args.method !== 'string'
+        || !(args.body instanceof Uint8Array)) throw sessionError('SESSION_REQUEST_INVALID');
+      if (args.configRevision !== configRevision) throw sessionError('SESSION_CONFIG_CHANGED');
+    } catch (error) {
+      if (args?.service === 'gamepb.itempb.ItemService' && args.method === 'Sell'
+        && args.options?.automaticFruitSaleScope !== undefined) error.isSessionAuthorityRejection = true;
+      throw error;
+    }
     return authority.run({ assertSend: () => {
       assertSend(); if (args.configRevision !== configRevision) throw sessionError('SESSION_CONFIG_CHANGED');
     } }, () => network.sendMsgAsync(args.service, args.method, Buffer.from(args.body), args.timeout, args.options || {}));
@@ -111,10 +123,12 @@ async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaste
   function wallet(kind, input = {}) {
     const state = network.getUserState();
     if (kind === 'coupon') state.coupon = Math.max(0, Number(input.value) || 0);
-    else if (kind === 'seedCost') for (const amount of input.amounts || []) state.gold -= Number(amount) || 0;
-    else if (kind === 'saleFallback') {
-      if (Number(state.gold || 0) - Number(input.previousGold || 0) <= 0 && input.gain > 0) {
-        state.gold = Number(state.gold || 0) + Number(input.gain); status.updateStatusGold(state.gold);
+    else if (kind === 'seedCost' || kind === 'saleFallback') {
+      const { reconcileGold } = require('../services/wallet-reconciliation');
+      const seed = kind === 'seedCost';
+      const amount = seed ? (input.amounts || []).reduce((sum, n) => sum + Number(n), 0) : Number(input.gain);
+      if (amount > 0 && reconcileGold(state, input.previousGold, seed ? -amount : amount)) {
+        status.updateStatusGold(state.gold);
       }
     } else if (kind === 'initialBag') {
       if (input.diamond !== undefined) state.diamond = Number(input.diamond) || 0;

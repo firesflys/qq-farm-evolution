@@ -1,6 +1,7 @@
 const fetch = require('node-fetch');
 const { createScheduler } = require('../services/scheduler');
 const wxLoginAdapter = require('../services/wx-login-adapter');
+const { bindingIdentity } = require('./session-registry');
 
 const WX_KEEPALIVE_AHEAD_MIN_MS = 35 * 60000;
 const WX_KEEPALIVE_AHEAD_MAX_MS = 45 * 60000;
@@ -87,10 +88,13 @@ function createAutoCodeRefreshService(deps) {
     enableNotices.delete(`${String(accountId)}:recovery`);
   }
   const recoveryState = new Map();
+  const offlineRecoveries = new Map();
+  const keepaliveBindings = new Map();
   const keepaliveGeneration = new Map();
   const credentialGeneration = new Map();
   const definitiveCredentialFailures = new Map();
   const codeRefreshes = new Map();
+  let nextCodeRefreshIntent = 0;
   const MAX_DAILY_RECOVERIES = 5;
   const MAX_CONSECUTIVE_FAILURES = 3;
 
@@ -124,6 +128,18 @@ function createAutoCodeRefreshService(deps) {
     return accounts.find(acc => String(acc.id) === String(accountId));
   }
 
+  function findWxAuthorization(accountId) {
+    const account = findAccount(accountId);
+    if (account?.platform !== 'wx') return null;
+    return account.credentialGeneration ? account : (store.ensureAccountSessionMetadata?.(account.id) || account);
+  }
+
+  function isCurrentWxAuthorization(original, current = findAccount(original.id)) {
+    return original.platform === 'wx' && current?.platform === 'wx'
+      && current.username === original.username && current.wxid === original.wxid
+      && current.credentialGeneration === original.credentialGeneration;
+  }
+
   function isDefinitiveCredentialFailure(error) {
     return typeof wxLoginAdapter.isDefinitiveWxCredentialError === 'function'
       && wxLoginAdapter.isDefinitiveWxCredentialError(error && error.message ? error.message : error);
@@ -142,8 +158,9 @@ function createAutoCodeRefreshService(deps) {
     // 失败前 token 可能已滚动，必须记录持久化后的身份。
     const account = findAccount(accountId);
     definitiveCredentialFailures.set(String(accountId), credentialIdentity(account));
+    keepaliveBindings.delete(String(accountId));
     scheduler.clear(getKeepaliveTaskName(accountId));
-    scheduler.clear(`relogin_${String(accountId)}`);
+    cancelRecovery(accountId);
     if (onWxCredentialDefinitivelyInvalid && account && String(account.platform || '') === 'wx') {
       // 带绑定快照（属主/wxid）异步传递，回调侧不再回头取「当前值」；
       // QQ 账号即使错误文案命中也不走微信重扫提醒。
@@ -201,15 +218,32 @@ function createAutoCodeRefreshService(deps) {
 
     if (apiKey) {
       const proxyApiUrl = String(wxConfig.proxyApiUrl || 'https://code.z74d.top/api').trim();
-      const targetUrl = `${proxyApiUrl  }?api_key=${  encodeURIComponent(apiKey)  }&action=jslogin`;
-      const response = await fetch(targetUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ wxid, appid: appId }),
-      });
-      const data = await response.json();
+      let data;
+      try {
+        const target = new URL(proxyApiUrl);
+        if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.hash) {
+          throw new Error('Invalid WeChat proxy configuration');
+        }
+        target.searchParams.set('api_key', apiKey);
+        target.searchParams.set('action', 'jslogin');
+        const response = await fetch(target.toString(), {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(110_000),
+          size: 2 * 1024 * 1024,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ wxid, appid: appId }),
+        });
+        if (!response.ok) throw new Error('Unexpected WeChat proxy HTTP status');
+        data = await response.json();
+      } catch {
+        throw new Error('兼容代理请求失败，请检查服务端代理配置');
+      }
       if (data && data.code === 0 && data.data && data.data.code) return String(data.data.code);
-      throw new Error(data && data.msg ? data.msg : '代理获取 Code 失败');
+      if (isDefinitiveCredentialFailure(data?.msg)) {
+        throw Object.assign(new Error('微信授权已失效，请重新扫码'), { definitive: true });
+      }
+      throw new Error('兼容代理未返回农场 Code');
     }
 
     const apiBase = String(wxConfig.apiBase || 'https://code.z74d.top/api').trim();
@@ -232,15 +266,11 @@ function createAutoCodeRefreshService(deps) {
     const key = String(accountId);
     const generation = keepaliveGeneration.get(key) || 0;
     const authorizationGeneration = credentialGeneration.get(key) || 0;
-    const original = findAccount(key);
-    if (!original || isCredentialBlocked(key)
+    const original = findWxAuthorization(key);
+    if (original?.platform !== 'wx' || isCredentialBlocked(key)
       || (store.isAccountAutoLogin && !store.isAccountAutoLogin(original))) return null;
-    const binding = JSON.stringify([original.id, original.username || '', original.wxid || '']);
-    const credentialGuard = () => {
-      const current = findAccount(key);
-      return (credentialGeneration.get(key) || 0) === authorizationGeneration && current
-        && JSON.stringify([current.id, current.username || '', current.wxid || '']) === binding;
-    };
+    const credentialGuard = () => (credentialGeneration.get(key) || 0) === authorizationGeneration
+      && isCurrentWxAuthorization(original);
     const guard = () => credentialGuard() && (keepaliveGeneration.get(key) || 0) === generation
       && (!store.isAccountAutoLogin || store.isAccountAutoLogin(findAccount(key)))
       && !isCredentialBlocked(key) && (!options.guard || options.guard());
@@ -258,17 +288,51 @@ function createAutoCodeRefreshService(deps) {
   }
 
   function isRestartGenerationCurrent(accountId, generation) {
-    return (keepaliveGeneration.get(String(accountId)) || 0) === generation
+    return findAccount(accountId)?.platform === 'wx'
+      && (keepaliveGeneration.get(String(accountId)) || 0) === generation
       && !isCredentialBlocked(accountId);
   }
 
-  async function refreshAccountCode(accountId, reason = 'timer') {
+  function canRefreshAccount(account) {
+    return account?.platform === 'wx' && account.autoLogin !== false
+      && (!store.isAccountAutoLogin || store.isAccountAutoLogin(account));
+  }
+
+  function refreshBinding(account) {
+    // A host handoff can rotate the session without changing the authorization.
+    return JSON.stringify([bindingIdentity({ ...account, sessionGeneration: '' }),
+      account.ownerId, account.userId, account.credentialGeneration]);
+  }
+
+  async function refreshAccountCode(accountId, reason = 'timer', options = {}) {
     const key = String(accountId);
+    const account = findWxAuthorization(key);
+    if (!canRefreshAccount(account) || options.isCurrent?.() === false) return false;
+    // 收到登录失效时的首次换码也受断线自动恢复开关控制。
+    if (reason === 'ws_400' && (!normalizeConfig(key).enabled || !String(account.wxid || '').trim())) return false;
     const generation = keepaliveGeneration.get(key) || 0;
+    const binding = refreshBinding(account);
+    const session = account.sessionGeneration;
+    let handedOff = false;
+    const stillCurrent = () => {
+      const current = findAccount(key);
+      return (keepaliveGeneration.get(key) || 0) === generation && canRefreshAccount(current)
+        && (reason !== 'ws_400' || normalizeConfig(key).enabled)
+        && (handedOff || (current.sessionGeneration === session && current.uin === account.uin && current.openId === account.openId))
+        && refreshBinding(current) === binding && options.isCurrent?.() !== false;
+    };
     const existing = codeRefreshes.get(key);
-    if (existing && existing.generation === generation) return existing.task;
-    const task = performCodeRefresh(accountId, reason);
-    const entry = { generation, task };
+    const confirmConnection = typeof options.confirmConnection === 'function';
+    if (existing && existing.generation === generation && existing.binding === binding
+      && existing.stillCurrent()) {
+      if (options.recovery && existing.recovery !== options.recovery) return false;
+      if (confirmConnection && !existing.confirmConnection) return { ok: false, recoveryPending: true };
+      const result = await existing.task;
+      return confirmConnection ? result : result === true || result?.ok === true;
+    }
+    const intentKey = `refresh:${++nextCodeRefreshIntent}`;
+    const task = performCodeRefresh(account, reason, stillCurrent, intentKey, options, () => { handedOff = true; });
+    const entry = { generation, binding, task, confirmConnection, recovery: options.recovery, stillCurrent };
     codeRefreshes.set(key, entry);
     try {
       return await task;
@@ -277,28 +341,49 @@ function createAutoCodeRefreshService(deps) {
     }
   }
 
-  async function performCodeRefresh(accountId, reason) {
-    const key = String(accountId);
-    const generation = keepaliveGeneration.get(key) || 0;
-    const stillCurrent = () => (keepaliveGeneration.get(key) || 0) === generation;
-    let account = findAccount(accountId);
-    if (!account) return false;
+  async function performCodeRefresh(initialAccount, reason, stillCurrent, intentKey, options, handOff) {
+    let account = initialAccount;
+    const accountId = account.id;
+    // A rotation may already have consumed the previous long credential when
+    // a stop or a settings change cancels the game login.
+    const credentialGuard = () => isCurrentWxAuthorization(initialAccount);
+    const startup = reason === 'startup';
+    const verifiedRelogin = !startup && typeof options.isCurrent === 'function';
     const controls = typeof resolveWorkerControls === 'function' ? (resolveWorkerControls() || {}) : {};
-    if (typeof controls.tryAdoptAccountSession === 'function') {
-      const adoption = await controls.tryAdoptAccountSession(account);
+    // Only an absent or positively offline local host permits a new login.
+    // Check again after the exchange: the resident connection can recover
+    // while the credential service is busy.
+    async function inspectHost() {
+      const adoption = await controls.tryAdoptAccountSession(account, {
+        isCurrent: stillCurrent, ...(verifiedRelogin ? { connectedOnly: true } : {}),
+      });
       if (!stillCurrent()) return false;
+      if (verifiedRelogin && adoption.state === 'adopted') {
+        const connected = adoption.facts?.game?.connected === true && adoption.facts.game.terminal !== true;
+        if (connected && adoption.facts?.business?.ready === true) {
+          return { ok: true, mode: 'existing_connection', connected: true, businessReady: true };
+        }
+        return { ok: false, recoveryPending: true, connected };
+      }
       if (adoption.state === 'adopted'
         && (!account.credentialGeneration || adoption.facts?.game?.loginCredentialGeneration === account.credentialGeneration)) return true;
-      if (!['adopted', 'absent'].includes(adoption.state)) return false;
+      if (!['adopted', 'absent'].includes(adoption.state)
+        && !(verifiedRelogin && adoption.state === 'offline')) {
+        return verifiedRelogin || startup ? { ok: false, recoveryPending: true, connected: adoption.facts?.game?.connected === true } : false;
+      }
+      return null;
     }
-    if (isCredentialBlocked(accountId)) return false;
-    const manualReason = reason === 'manual_start' || reason === 'manual_relogin';
-    if (store.isAccountAutoLogin && !store.isAccountAutoLogin(account) && !manualReason) {
-      return false;
+    if (typeof controls.tryAdoptAccountSession === 'function') {
+      const existing = await inspectHost();
+      if (existing !== null) return existing;
     }
+    if (!stillCurrent() || isCredentialBlocked(accountId)) return false;
 
-    const recovery = isRecoveryReason(reason) ? getRecoveryState(accountId) : null;
-    if (recovery && (recovery.attempts >= MAX_DAILY_RECOVERIES
+    const recovery = (options.recovery || isRecoveryReason(reason)) ? getRecoveryState(accountId) : null;
+    const recoveryLimit = options.recovery?.kind === 'kickout' || (!options.recovery && /^kickout(?::|$)/.test(reason))
+      ? kickoutAttemptLimit(accountId)
+      : MAX_DAILY_RECOVERIES;
+    if (recovery && (recovery.attempts >= recoveryLimit
       || recovery.failures >= MAX_CONSECUTIVE_FAILURES)) {
       addAccountLog('auto_relogin_blocked', '自动重登已熔断，请检查网络或重新扫码',
         account.id, account.name, { reason, ...recovery });
@@ -321,24 +406,41 @@ function createAutoCodeRefreshService(deps) {
       const expiresAt = Number(account.wxCredentialExpiresAt) || 0;
       const credentialNearExpiry = expiresAt <= 0 || expiresAt <= Date.now() + WX_KEEPALIVE_AHEAD_MAX_MS;
       if (credentialNearExpiry && account.loginBuffer && account.refreshtoken) {
-        const keptAlive = await keepCredentialAlive(account);
-        if (!stillCurrent()) return false;
+        const keptAlive = await keepCredentialAlive(account, { shouldStart: stillCurrent });
+        if (!stillCurrent() || keptAlive?.superseded) return false;
         if (keptAlive && !keptAlive.Success
           && (keptAlive.definitive === true || isDefinitiveCredentialFailure(keptAlive.Message))) {
           const error = new Error(keptAlive.Message || '微信授权已失效，请重新扫码');
           error.definitive = true;
           throw error;
         }
-        if (keptAlive && keptAlive.Success) account = findAccount(accountId) || account;
+        if (keptAlive?.Success) account = findAccount(accountId);
       }
-      const code = await requestFarmCode(account, wxConfig);
       if (!stillCurrent()) return false;
+      const code = await requestFarmCode(account, wxConfig, stillCurrent, { credentialGuard, intentKey });
+      if (!stillCurrent()) return false;
+      if ((options.recovery || startup || reason === 'manual_start') && typeof controls.tryAdoptAccountSession === 'function') {
+        const restored = await inspectHost();
+        if (restored !== null) return restored;
+        if (!stillCurrent()) return false;
+      }
+      if (typeof options.confirmConnection === 'function') {
+        const current = await options.confirmConnection();
+        if (!stillCurrent()) return false;
+        if (current?.state !== 'offline') {
+          const connected = current?.connected === true;
+          if (current?.state === 'restored' && connected && current.businessReady === true) {
+            return { ok: true, mode: 'existing_connection', connected: true, businessReady: true };
+          }
+          return { ok: false, recoveryPending: true, connected };
+        }
+      }
       // 只写本轮生成的 Code；断线保活可能刚刚滚动过 loginBuffer/token，
       // 不能用函数开头读取的旧 account 快照把新长凭据覆盖回去。
       const previousCode = String(account.code || '');
       addOrUpdateAccount({ id: account.id, code });
       const persistedAccount = findAccount(accountId);
-      const nextAccount = persistedAccount || { ...account, code };
+      if (persistedAccount?.code !== code || !credentialGuard()) return false;
       if (persistedAccount && persistedAccount.code === code && previousCode !== String(code)) {
         try {
           require('../services/daily-events').recordAutomationEvent(account.id, 'login',
@@ -346,19 +448,28 @@ function createAutoCodeRefreshService(deps) {
         } catch { /* Observability must not affect credential renewal or recovery. */ }
       }
 
-      const controls = typeof resolveWorkerControls === 'function' ? (resolveWorkerControls() || {}) : {};
       if (typeof controls.restartWorker === 'function') {
-        const started = await controls.restartWorker(nextAccount);
+        // Only this restart may replace the physical session. Before dispatch a
+        // changed source session invalidates the exchange and the pending code.
+        handOff();
+        const isCurrent = options.isLoginCurrent
+          ? () => credentialGuard() && options.isLoginCurrent()
+          : stillCurrent;
+        const started = await controls.restartWorker(persistedAccount, { isCurrent, preserveRecovery: true,
+          ...(options.recovery && { onWorkerRegistered: worker => { options.recovery.worker = worker; } }) });
+        if (options.recovery && !stillCurrent()) return false;
+        if (!credentialGuard()) return false;
         if (started === false) throw new Error('账号启动被拒绝');
       }
+      if (options.isLoginCurrent?.() === false || !credentialGuard()) return false;
 
-      addAccountLog('auto_code_refresh', `自动刷新 Code 成功，已重启账号: ${  account.name}`,
+      addAccountLog('auto_code_refresh', `自动刷新 Code 成功，已提交账号启动: ${  account.name}`,
         account.id, account.name, { reason });
       log('系统', `自动刷新 Code 成功: ${  account.name}`, {
         accountId: String(account.id),
         accountName: account.name,
       });
-      if (recovery) recovery.failures = 0;
+      if (recovery && !options.recovery) recovery.failures = 0;
       definitiveCredentialFailures.delete(String(accountId));
       return true;
     } catch (err) {
@@ -389,29 +500,34 @@ function createAutoCodeRefreshService(deps) {
     const taskName = getKeepaliveTaskName(accountId);
     scheduler.clear(taskName);
 
-    const account = findAccount(accountId);
-    if (!account || !account.loginBuffer || !account.refreshtoken) return false;
-    if (store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) return false;
+    const account = findWxAuthorization(accountId);
+    if (!canRefreshAccount(account) || !account.wxid || !account.loginBuffer || !account.refreshtoken) return false;
     if (isCredentialBlocked(accountId)) return false;
+
+    const currentKeepaliveAccount = () => {
+      if (keepaliveGeneration.get(accountKey) !== generation) return null;
+      const current = findAccount(accountId);
+      if (!canRefreshAccount(current) || !isCurrentWxAuthorization(account, current) || !current.loginBuffer || !current.refreshtoken
+        || isCredentialBlocked(accountId)) return null;
+      return current;
+    };
 
     let consecutiveFailures = 0;
     const scheduleNextKeepalive = (reason = 'normal') => {
-      if (keepaliveGeneration.get(accountKey) !== generation) return;
-      const scheduledAccount = findAccount(accountId);
-      if (!scheduledAccount || !scheduledAccount.loginBuffer || !scheduledAccount.refreshtoken) return;
+      const scheduledAccount = currentKeepaliveAccount();
+      if (!scheduledAccount) return;
       const delayMs = getCredentialKeepaliveDelayMs(scheduledAccount, {
         reason,
         failureCount: consecutiveFailures,
         now: Date.now(),
       });
       scheduler.setTimeoutTask(taskName, delayMs, async () => {
-        if (keepaliveGeneration.get(accountKey) !== generation) return;
-        const latest = findAccount(accountId);
-        if (!latest || !latest.loginBuffer || !latest.refreshtoken) return;
+        const latest = currentKeepaliveAccount();
+        if (!latest) return;
         let nextReason = 'normal';
         try {
-          const result = await keepCredentialAlive(latest);
-          if (keepaliveGeneration.get(accountKey) !== generation) return;
+          const result = await keepCredentialAlive(latest, { shouldStart: () => !!currentKeepaliveAccount() });
+          if (result?.superseded || !currentKeepaliveAccount()) return;
           if (!result.Success) {
             consecutiveFailures += 1;
             nextReason = result.definitive === true || isDefinitiveCredentialFailure(result.Message)
@@ -426,7 +542,7 @@ function createAutoCodeRefreshService(deps) {
             consecutiveFailures = 0;
           }
         } catch (error) {
-          if (keepaliveGeneration.get(accountKey) !== generation) return;
+          if (!currentKeepaliveAccount()) return;
           consecutiveFailures += 1;
           nextReason = isDefinitiveCredentialFailure(error) ? 'definitive' : 'retry';
           if (nextReason === 'definitive') blockCredential(accountId);
@@ -452,72 +568,69 @@ function createAutoCodeRefreshService(deps) {
     return true;
   }
 
-  function armOfflineCredentialKeepalive(accountId) {
-    const accountKey = String(accountId || '');
-    const generation = (keepaliveGeneration.get(accountKey) || 0) + 1;
-    keepaliveGeneration.set(accountKey, generation);
-    return armCredentialKeepalive(accountId, generation, 'offline');
+  function ensureCredentialKeepalive(accountId, mode = 'online') {
+    const key = String(accountId);
+    const account = findWxAuthorization(key);
+    if (!canRefreshAccount(account) || !account.wxid || !account.loginBuffer || !account.refreshtoken
+      || isCredentialBlocked(key)) return;
+    const binding = refreshBinding(account);
+    if (keepaliveBindings.get(key) === binding) return;
+    const generation = (keepaliveGeneration.get(key) || 0) + 1;
+    keepaliveGeneration.set(key, generation);
+    if (armCredentialKeepalive(key, generation, mode)) keepaliveBindings.set(key, binding);
+    else keepaliveBindings.delete(key);
+  }
+
+  function updateAccountSettings(accountId) {
+    const key = String(accountId);
+    const task = offlineRecoveries.get(key);
+    const cfg = normalizeConfig(key);
+    if (task) {
+      if (!isRecoveryCurrent(task)) cancelRecovery(key);
+      else if (task.state === 'waiting') armRecovery(task);
+    }
+    const account = findAccount(key);
+    if (!cfg.enabled) enableNotices.delete(`${key}:recovery`);
+    else if (canRefreshAccount(account) && account.wxid && !isCredentialBlocked(key)) {
+      logEnableNotice('recovery', key, `断线自动恢复已启用: ${account.name}，失败后约 ${cfg.intervalMinutes} 分钟重试`, {
+        accountId: key, accountName: account.name,
+      });
+    }
+  }
+
+  function workerStarted(accountId, { preserveRecovery = false } = {}) {
+    if (!preserveRecovery) cancelRecovery(accountId);
+    ensureCredentialKeepalive(accountId);
+    updateAccountSettings(accountId);
   }
 
   function scheduleAccount(accountId) {
-    const accountKey = String(accountId || '');
-    const generation = (keepaliveGeneration.get(accountKey) || 0) + 1;
-    keepaliveGeneration.set(accountKey, generation);
-    const cfg = normalizeConfig(accountId);
-    const taskName = getTaskName(accountId);
-    scheduler.clear(taskName);
-    scheduler.clear(getKeepaliveTaskName(accountId));
-    // 手动/自动启动账号时，取消待执行的被踢接管倒计时，避免稍后多余的重启
-    scheduler.clear(`relogin_${String(accountId || '')}`);
-
-    const account = findAccount(accountId);
-    if (account && store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) {
-      clearEnableNotices(accountId);
-      return;
-    }
-    if (account && isCredentialBlocked(accountId)) {
-      log('系统', `微信授权已失效，等待重新扫码后再登录: ${account.name}`, {
-        accountId: String(accountId), accountName: account.name,
-      });
-      return;
-    }
-    if (!account || !String(account.wxid || '').trim()) {
-      log('系统', '自动刷新 Code 未启动: 账号缺少 wxid', {
-        accountId: String(accountId),
-        accountName: account && account.name || '',
-      });
-      return;
-    }
-
-    armCredentialKeepalive(accountId, generation, 'online');
-
-    // 旧版在这里每隔 intervalMinutes 主动换 Code 并重启 Worker，会人为制造周期掉线。
-    // 现在该配置只控制真实断线后的自动恢复间隔；在线会话只走上面的凭据保活。
-    if (!cfg.enabled) enableNotices.delete(`${String(accountId)}:recovery`);
-    if (cfg.enabled) {
-      logEnableNotice('recovery', accountId, `断线自动恢复已启用: ${account.name}，失败后约 ${cfg.intervalMinutes} 分钟重试`, {
-        accountId: String(accountId),
-        accountName: account.name,
-      });
-    }
+    stopAccount(accountId, { resetNotices: false });
+    workerStarted(accountId);
   }
 
   function rescheduleAll() {
-    scheduler.clearAll();
-    const data = getAccounts();
-    const accounts = Array.isArray(data && data.accounts) ? data.accounts : [];
+    const accounts = getAccounts()?.accounts || [];
     for (const account of accounts) {
-      scheduleAccount(account.id);
+      ensureCredentialKeepalive(account.id, offlineRecoveries.has(String(account.id)) ? 'offline' : 'online');
+      updateAccountSettings(account.id);
     }
   }
 
-  function stopAccount(accountId) {
-    clearEnableNotices(accountId);
+  function cancelRecovery(accountId) {
+    const key = String(accountId);
+    offlineRecoveries.delete(key);
+    scheduler.clear(`relogin_${key}`);
+  }
+
+  function stopAccount(accountId, { resetNotices = true } = {}) {
+    if (resetNotices) clearEnableNotices(accountId);
     const accountKey = String(accountId || '');
     keepaliveGeneration.set(accountKey, (keepaliveGeneration.get(accountKey) || 0) + 1);
+    keepaliveBindings.delete(accountKey);
     scheduler.clear(getTaskName(accountId));
     scheduler.clear(getKeepaliveTaskName(accountId));
-    scheduler.clear(`relogin_${String(accountId || '')}`);
+    cancelRecovery(accountKey);
   }
 
   function invalidateCredentialTasks(accountId) {
@@ -564,95 +677,161 @@ function createAutoCodeRefreshService(deps) {
       : kickoutBackoffMs(attemptIndex);
   }
 
+  /** 每日自动接管次数上限：账号自定义了正数则用自定义值，否则用默认 5 次 */
+  function kickoutAttemptLimit(accountId) {
+    let cfg = null;
+    try { cfg = typeof store.getKickoutRelogin === 'function' ? store.getKickoutRelogin(accountId) : null; } catch { cfg = null; }
+    const custom = Number.parseInt(String(cfg && cfg.maxAttempts), 10);
+    return Number.isFinite(custom) && custom > 0 ? Math.min(custom, 50) : MAX_DAILY_RECOVERIES;
+  }
+
   function formatBackoff(ms) {
     const min = Math.round(ms / 60000);
     return min >= 60 ? `${Math.round((min / 60) * 10) / 10} 小时` : `${min} 分钟`;
   }
 
-  /**
-   * 被其他终端踢下线后的自动接管调度。
-   * @param {string} accountId
-   * @param {string} reason
-   * @param {number} sessionMs 被踢前本次会话持续时长（毫秒，仅用于日志）
-   * @returns {boolean} 是否已排程
-   */
-  function scheduleKickoutRelogin(accountId, reason = 'kickout', sessionMs = 0) {
-    const account = findAccount(accountId);
-    if (!account || !account.loginBuffer) return false;
-    if (store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) return false;
-    if (isCredentialBlocked(accountId)) return false;
-    const recovery = getRecoveryState(accountId);
-    if (recovery.attempts >= MAX_DAILY_RECOVERIES
-      || recovery.failures >= MAX_CONSECUTIVE_FAILURES) {
-      return false; // 交给调用方走原 scheduleRelogin（含熔断提示）
+  function recoveryAllowed(account, singleAttempt) {
+    return canRefreshAccount(account) && !!String(account.wxid || '').trim()
+      && (singleAttempt ? !account.loginBuffer && getWxConfig().enabled !== false : !!account.loginBuffer)
+      && normalizeConfig(account.id).enabled && !isCredentialBlocked(account.id);
+  }
+
+  function isRecoveryCurrent(task) {
+    const account = findAccount(task.key);
+    return offlineRecoveries.get(task.key) === task && recoveryAllowed(account, task.singleAttempt)
+      && task.sessionGeneration === account.sessionGeneration
+      && refreshBinding(account) === task.binding && !task.isOnline?.();
+  }
+
+  function sessionReplaced(id, previous, next) {
+    const task = offlineRecoveries.get(String(id));
+    if (task && task.sessionGeneration === previous) task.sessionGeneration = next;
+  }
+
+  function armRecovery(task) {
+    const account = findAccount(task.key);
+    if (!isRecoveryCurrent(task)) return false;
+    const recovery = getRecoveryState(task.key);
+    const kickout = task.kind === 'kickout';
+    const limit = kickout ? kickoutAttemptLimit(task.key) : MAX_DAILY_RECOVERIES;
+    if (recovery.attempts >= limit || recovery.failures >= MAX_CONSECUTIVE_FAILURES) {
+      addAccountLog('auto_relogin_blocked', '自动重登次数已达上限，请检查网络或重新扫码',
+        account.id, account.name, { reason: task.reason, ...recovery });
+      cancelRecovery(task.key);
+      return false;
     }
 
-    const key = String(accountId);
-    // attempts 是已发起的接管次数（本次尚未计入）；默认第 1 次退 5 分钟逐级拉长，
-    // 面板设置了自定义延迟且在有效期内则固定用自定义值
-    const kickCfg = typeof store.getKickoutRelogin === 'function' ? store.getKickoutRelogin(accountId) : null;
-    const customActive = isKickoutOverrideActive(kickCfg);
-    const delayMs = resolveKickoutDelayMs(kickCfg, recovery.attempts);
-    const delayDesc = `${customActive ? '自定义 ' : ''}${formatBackoff(delayMs)}`;
+    const kickCfg = kickout ? store.getKickoutRelogin?.(task.key) : null;
+    const interval = normalizeConfig(task.key).intervalMinutes;
+    const timing = JSON.stringify([task.immediate, kickout ? kickCfg : interval, recovery.attempts]);
+    if (task.state === 'waiting' && task.timing === timing) return true;
+    const now = Date.now();
+    // A new attempt always waits the entire interval. Only edits to an
+    // existing wait reuse its original start, even across slow store reads.
+    if (task.state !== 'waiting') task.waitSince = now;
+    task.timing = timing;
+    const delay = task.immediate ? 0 : kickout
+      ? resolveKickoutDelayMs(kickCfg, recovery.attempts, now)
+      : interval * 60000;
+    const nextAt = Math.max(now, task.waitSince + delay);
+    task.state = 'waiting';
+    task.nextAt = nextAt;
+    scheduler.setTimeoutTask(`relogin_${task.key}`, nextAt - now, async () => {
+      if (offlineRecoveries.get(task.key) !== task) return;
+      if (!isRecoveryCurrent(task)) { cancelRecovery(task.key); return; }
+      task.state = 'retrying';
+      task.nextAt = null;
+      task.immediate = false;
+      let ok;
+      const daily = getRecoveryState(task.key);
+      const attemptsBefore = daily.attempts;
+      try {
+        ok = await refreshAccountCode(task.key, task.reason, { recovery: task, isCurrent: () => isRecoveryCurrent(task) });
+      } catch { ok = false; }
+      if (offlineRecoveries.get(task.key) !== task || task.state !== 'retrying') return;
+      if (!isRecoveryCurrent(task) || ok?.ok === true) { cancelRecovery(task.key); return; }
+      if (ok === true && task.worker) return;
+      if (ok === true) { cancelRecovery(task.key); return; }
+      // An uncertain local probe does not use the game login budget. Keep a
+      // separate bound so a missing host or control channel cannot loop forever.
+      if (task.singleAttempt) { cancelRecovery(task.key); return; }
+      if (ok?.recoveryPending || daily.attempts === attemptsBefore) {
+        task.unverified = (task.unverified || 0) + 1;
+        if (task.unverified >= MAX_CONSECUTIVE_FAILURES) {
+          addAccountLog('auto_relogin_blocked', '原连接状态持续无法确认，已停止自动重登，请在账号管理中核对',
+            account.id, account.name);
+          cancelRecovery(task.key);
+          return;
+        }
+      } else task.unverified = 0;
+      task.worker = null;
+      armRecovery(task);
+    });
 
-    const taskName = `relogin_${key}`;
-    scheduler.clear(taskName);
-    scheduler.setTimeoutTask(taskName, delayMs, () => {
-      const generation = keepaliveGeneration.get(String(accountId)) || 0;
-      const stillCurrent = () => (keepaliveGeneration.get(String(accountId)) || 0) === generation;
-      Promise.resolve(refreshAccountCode(accountId, reason)).then((ok) => {
-        // 换 Code 失败时不能把这次定时任务消费掉，否则账号会永久停在离线状态。
-        // 由统一熔断规则决定是否继续排程，成功后 startWorker 会清理旧任务。
-        if (!ok && stillCurrent() && !isCredentialBlocked(accountId)) scheduleKickoutRelogin(accountId, reason, sessionMs);
-      }).catch(() => {
-        if (stillCurrent() && !isCredentialBlocked(accountId)) scheduleKickoutRelogin(accountId, reason, sessionMs);
-      });
+    const delayDesc = formatBackoff(delay);
+    if (kickout) {
+      addAccountLog('kickout_relogin_scheduled', `被踢下线，${delayDesc}后自动尝试接管（今日第 ${recovery.attempts + 1} 次）`,
+        account.id, account.name, { reason: task.reason, sessionMs: task.sessionMs, delayMs: delay });
+    }
+    log('系统', `账号 ${account.name} 将在 ${delayDesc}后自动刷新凭证并重登`, {
+      accountId: task.key, accountName: account.name, reason: task.reason,
     });
-    // stopWorker 会先清理在线保活；等待接管期间必须立即重新挂载长凭据保活，
-    // 但不能提前申请游戏 Code 或启动 Worker。
-    armOfflineCredentialKeepalive(accountId);
-    log('系统', `账号 ${account.name} 被其他终端登录踢下线，${delayDesc}后自动尝试接管（今日第 ${recovery.attempts + 1} 次）`, {
-      accountId: key, accountName: account.name, reason,
-      sessionMs, delayMs, attempt: recovery.attempts + 1, custom: customActive,
-    });
-    addAccountLog('kickout_relogin_scheduled',
-      `被踢下线，${delayDesc}后自动尝试接管（今日第 ${recovery.attempts + 1} 次）`,
-      account.id, account.name, { reason, sessionMs, delayMs, attempt: recovery.attempts + 1, custom: customActive });
     return true;
   }
 
+  function queueRecovery(accountId, kind, reason, { sessionMs = 0, immediate = false, isOnline } = {}) {
+    const key = String(accountId);
+    const account = findWxAuthorization(key);
+    // Bufferless compatibility accounts previously had one immediate 400
+    // exchange only. They do not qualify for a scheduled retry or takeover.
+    const singleAttempt = reason === 'ws_400' && immediate && !account?.loginBuffer;
+    if (!recoveryAllowed(account, singleAttempt)) return false;
+    const current = offlineRecoveries.get(key);
+    if (current && isRecoveryCurrent(current)) return true;
+    const task = { key, kind, reason, sessionMs, binding: refreshBinding(account), immediate, isOnline,
+      singleAttempt, sessionGeneration: account.sessionGeneration };
+    offlineRecoveries.set(key, task);
+    ensureCredentialKeepalive(key, 'offline');
+    return armRecovery(task);
+  }
+
+  function scheduleKickoutRelogin(accountId, reason = 'kickout', sessionMs = 0) {
+    return queueRecovery(accountId, 'kickout', reason, { sessionMs });
+  }
+
   function scheduleRelogin(accountId, reason = 'offline') {
-    const cfg = normalizeConfig(accountId);
-    if (!cfg.enabled) return false;
-    const account = findAccount(accountId);
-    if (!account || !account.loginBuffer) return false;
-    if (store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) return false;
-    if (isCredentialBlocked(accountId)) return false;
-    const recovery = getRecoveryState(accountId);
-    if (recovery.attempts >= MAX_DAILY_RECOVERIES
-      || recovery.failures >= MAX_CONSECUTIVE_FAILURES) {
-      addAccountLog('auto_relogin_blocked', '自动重登次数已达上限，请检查网络或重新扫码',
-        account.id, account.name, { reason, ...recovery });
-      return false;
+    return queueRecovery(accountId, 'disconnect', reason);
+  }
+
+  function workerConnected(accountId, worker) {
+    const key = String(accountId);
+    const task = offlineRecoveries.get(key);
+    const current = findAccount(key);
+    if (!current || (current.credentialGeneration || '') !== (worker.credentialGeneration || '')) return;
+    if (recoveryState.has(key)) getRecoveryState(key).failures = 0;
+    if (task && refreshBinding(current) === task.binding && (!task.worker || task.worker === worker)) cancelRecovery(key);
+  }
+
+  function workerFailed(accountId, worker, kind, reason, sessionMs) {
+    const key = String(accountId);
+    const task = offlineRecoveries.get(key);
+    if (!task || task.state !== 'retrying' || task.worker !== worker || !isRecoveryCurrent(task)) return false;
+    if (task.singleAttempt) { cancelRecovery(key); return true; }
+    task.worker = null;
+    if (kind === 'kickout') {
+      task.kind = kind;
+      task.reason = reason;
+      task.sessionMs = sessionMs;
     }
-    const taskName = `relogin_${String(accountId || '')}`;
-    scheduler.clear(taskName);
-    scheduler.setTimeoutTask(taskName, cfg.intervalMinutes * 60000, () => {
-      const generation = keepaliveGeneration.get(String(accountId)) || 0;
-      const stillCurrent = () => (keepaliveGeneration.get(String(accountId)) || 0) === generation;
-      Promise.resolve(refreshAccountCode(accountId, reason)).then((ok) => {
-        // 失败后继续按原间隔排程，直到每日/连续失败熔断；成功后由
-        // scheduleAccount 清掉该任务并重新挂载在线保活。
-        if (!ok && stillCurrent() && !isCredentialBlocked(accountId)) scheduleRelogin(accountId, reason);
-      }).catch(() => {
-        if (stillCurrent() && !isCredentialBlocked(accountId)) scheduleRelogin(accountId, reason);
-      });
-    });
-    armOfflineCredentialKeepalive(accountId);
-    log('系统', `账号 ${account.name} 将在 ${cfg.intervalMinutes} 分钟后自动刷新凭证并重登`, {
-      accountId: String(accountId), accountName: account.name, reason,
-    });
+    getRecoveryState(key).failures += 1;
+    armRecovery(task);
     return true;
+  }
+
+  function getRecovery(accountId) {
+    const task = offlineRecoveries.get(String(accountId));
+    if (!task || !isRecoveryCurrent(task)) return null;
+    return { state: task.state, nextAt: task.nextAt, kind: task.kind };
   }
 
   return {
@@ -662,12 +841,22 @@ function createAutoCodeRefreshService(deps) {
     refreshAccountCode,
     isCredentialBlocked,
     scheduleAccount,
+    updateAccountSettings,
+    workerStarted,
+    workerConnected,
+    workerFailed,
+    sessionReplaced,
+    getRecovery,
+    cancelRecovery,
+    hasCodeRefresh: id => codeRefreshes.has(String(id)),
+    scheduleInvalidCodeRecovery: (id, isOnline) => queueRecovery(id, 'disconnect', 'ws_400', { immediate: true, isOnline }),
     rescheduleAll,
     stopAccount,
     scheduleRelogin,
     scheduleKickoutRelogin,
     isKickoutOverrideActive,
     resolveKickoutDelayMs,
+    kickoutAttemptLimit,
   };
 }
 

@@ -54,7 +54,8 @@ function fixture(t, options = {}) {
     const context = {
         Date, Set, Map, Number, Math, Array, crypto, visitDiagnosticSalt: crypto.randomBytes(32),
         require: name => {
-            assert.equal(name, './friend-auto-bad', 'watchlistPollTick 只允许依赖 friend-auto-bad');
+            if (name === './friend-activity') return require('../src/services/friend-activity');
+            assert.equal(name, './friend-auto-bad');
             return autoBadModule;
         },
         process: { env: { FARM_ACCOUNT_ID: 'fixture-account' } },
@@ -83,7 +84,8 @@ function fixture(t, options = {}) {
         // 生产模块级状态：单访在途互斥标志（isFriendVisitBusy 读它）
         watchlistVisitInFlight: false,
         watchlistNames: new Map([[9, 'fixture-friend']]), watchlistWindowAnnounced: new Map(),
-        friendSummaryDueByGid: new Map(),
+        summarySchedule: require('../src/services/friend-summary-schedule').createFriendSummarySchedule(),
+        CONFIG: { stealRediscoveryMinutes: 6 }, externalSchedulerMode: false,
         lastRipeRefreshAt: 0, nextFriendStealDueAtMs: 0, nextWatchlistStealDueAtMs: 0,
         OWN_HARVEST_RESERVE_MS: 10_000, WATCHLIST_POLL_TICK_MS: 3000,
         WATCHLIST_POLL_IDLE_MIN_MS: 300_000, WATCHLIST_POLL_IDLE_MAX_MS: 480_000,
@@ -122,13 +124,13 @@ function fixture(t, options = {}) {
     };
     const functions = ['getWatchlistWakeBeforeMs', 'nextWatchlistPollDelayMs', 'isWatchlistObservationWindow',
         'scheduleWatchlistPollNext', 'watchlistPollTick', 'watchlistPollTickDelayMs',
-        'updateSummaryDueActionCache', 'applyStealScheduleFromFriends']
+        'applyStealScheduleFromFriends']
         .map(name => sourceFunction(orchestrator, name));
     vm.createContext(context);
     vm.runInContext([sourceReadState(), ...functions,
         sourceFunction(visits, 'captureGovernedWarnSeq'), sourceFunction(visits, 'wireGovernedEnterWarn'),
         sourceFunction(api, 'enterFriendFarm'),
-        sourceFunction(visits, 'visitTrace'), sourceFunction(visits, 'visitFriendForSteal')].join('\n'), context);
+        sourceFunction(visits, 'nextStealVisitAt'), sourceFunction(visits, 'visitTrace'), sourceFunction(visits, 'visitFriendForSteal')].join('\n'), context);
     return { flags, context, transport, logs,
         tick: () => context.watchlistPollTick(), time: () => time,
         setTime: value => { time = value; }, setGids: value => { gids = value; },
