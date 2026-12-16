@@ -17,6 +17,14 @@ test('persistent binding follows owner and authorization nonce without tying it 
   assert.notEqual(bindingIdentity({ ...account, username: 'another-owner' }), binding);
 });
 
+test('session release times out without touching a live process and refuses an unrelated identity', { skip: process.platform !== 'linux' }, async () => {
+  const { waitForSessionRelease } = require('../src/runtime/session-registry');
+  const current = { accountId: 'own', pid: process.pid, starttime: processStarttime(process.pid) };
+  await assert.rejects(waitForSessionRelease(temporary, 'own', current, 5), { code: 'SESSION_RELEASE_TIMEOUT' });
+  await assert.rejects(waitForSessionRelease(temporary, 'other', current, 5), { code: 'SESSION_RELEASE_UNVERIFIED' });
+  assert.equal(processStarttime(process.pid), current.starttime);
+});
+
 test('private directories reject symlink ancestors before creating any child', () => {
   const outside = target('outside'); fs.mkdirSync(outside, { mode: 0o700 });
   const link = target('link'); fs.symlinkSync(outside, link);
@@ -55,4 +63,43 @@ test('an asynchronous framed handler rejection closes its socket without unhandl
     const bytes = encode({ kind: 'request' }); const header = Buffer.alloc(4); header.writeUInt32BE(bytes.length);
     client.write(Buffer.concat([header, bytes])); await closed;
   } finally { client?.destroy(); await new Promise(resolve => server.close(resolve)); }
+});
+
+test('工作区清理同时保护运行中的宿主和业务目录，损坏的记录会阻止清理', () => {
+  if (process.platform !== 'linux') return;
+  const { atomicJson, pinnedSessionRoots } = require('../src/runtime/session-records');
+  const dataDir = target('pin-records');
+  assert.equal(pinnedSessionRoots(dataDir).size, 0);
+  assert.equal(fs.existsSync(dataDir), false);
+  const paths = pathsFor(dataDir, 'one');
+  secureDirectory(paths.directory);
+  const value = { pid: process.pid, starttime: processStarttime(process.pid), sourceRoot: target('host'),
+    businessRoots: [target('original'), target('new')] };
+  atomicJson(paths.descriptor, value);
+  assert.deepEqual(pinnedSessionRoots(dataDir), new Set([value.sourceRoot, ...value.businessRoots]));
+  atomicJson(paths.descriptor, { ...value, starttime: 'a-different-launch' });
+  assert.equal(pinnedSessionRoots(dataDir).size, 0);
+  atomicJson(paths.descriptor, { ...value, businessRoots: target('single') });
+  assert.throws(() => pinnedSessionRoots(dataDir), /Invalid session/);
+  atomicJson(paths.descriptor, { ...value, businessRoots: ['relative'] });
+  assert.throws(() => pinnedSessionRoots(dataDir), /Invalid session/);
+  assert.equal(require('../src/runtime/session-update').pinnedSessionRoots, pinnedSessionRoots);
+});
+
+test('核验未运行的账号只读已有记录，不加载宿主启动和发布逻辑', () => {
+  const dataDir = target('absent-proof');
+  fs.mkdirSync(dataDir, { mode: 0o700 });
+  fs.writeFileSync(path.join(dataDir, 'accounts.json'), JSON.stringify({ accounts: [{ id: 'absent', autoLogin: true }] }));
+  // Run in a fresh module cache. The normal registry tests above also exercise host creation.
+  require('node:child_process').execFileSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    const update = require('./session-update');
+    update.collectSessionProofs(process.env.FARM_DATA_DIR).then(proofs => {
+      assert.deepEqual(proofs, []);
+      assert.ok(require.cache[require.resolve('./session-connection')]);
+      for (const file of ['./session-registry', './session-contract', '../services/evolution-publish', '../../scripts/evolution-apply-process'])
+        assert.ok(!require.cache[require.resolve(file)], file);
+    }).catch(error => { console.error(error); process.exitCode = 1; });
+  `], { cwd: path.resolve(__dirname, '../src/runtime'), env: { ...process.env, FARM_DATA_DIR: dataDir }, timeout: 10000 });
+  assert.deepEqual(fs.readdirSync(dataDir), ['accounts.json']);
 });

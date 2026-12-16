@@ -1,3 +1,4 @@
+const { isTerminalConnectionError, LOGIN_INIT_FAILED } = require('./connection-errors');
 const { createScheduler } = require('../services/scheduler');
 
 // 萌宠业务错误元数据校验（2026-09-20 跨 Worker 丢失修复）：
@@ -58,6 +59,8 @@ function createWorkerManager(deps) {
     const scheduler = createScheduler('worker_manager');
     const restartHistory = new Map();
     const credentialRefreshes = new Map();
+    const stopGenerations = new Map();
+    const pendingRestarts = new Set();
     // RPC 超时定时器全局序号：worker 记录的 reqId 从 1 重置，按账号+reqId
     // 命名会在换代后重名（新请求覆盖旧定时器，旧 promise 永久悬挂）。
     let rpcTimerSeq = 0;
@@ -364,7 +367,7 @@ function createWorkerManager(deps) {
      * 启动账号 Worker
      */
     function startWorker(account, startOptions = {}) {
-        if (!account || !account.id) return false;
+        if (managerClosing || !account || !account.id) return false;
         // 全程使用 canonical latest：restartWorker 闭包捕获的是排队重启时的
         // 快照，两轮扫码并发时旧快照会把上一轮 Code/身份元数据发给新 Worker。
         // 持久层没有该账号时保留传入快照兜底（等价于旧行为）。
@@ -379,7 +382,7 @@ function createWorkerManager(deps) {
             return false;
         }
         if (workers[latest.id]) return false;
-        if (persistentMode) latest = deps.store.ensureAccountSessionMetadata(latest.id) || latest;
+        latest = deps.store?.ensureAccountSessionMetadata?.(latest.id) || latest;
 
         const startNotice = persistentMode
             ? (startOptions.adoptOnly === true ? '正在接管已有农场连接' : '正在初始化常驻账号管理')
@@ -404,7 +407,7 @@ function createWorkerManager(deps) {
         }
 
         // 注册 Worker 记录
-        workers[latest.id] = {
+        const worker = workers[latest.id] = {
             process: proc,
             status: null,
             logs: [],
@@ -429,18 +432,6 @@ function createWorkerManager(deps) {
             sessionFacts: null,
             lastPongAt: Date.now()
         };
-
-        // 发送启动配置（同上：用 latest 的 Code/平台，不用旧快照）
-        proc.send({
-            type: 'start',
-            config: { code: latest.code, platform: latest.platform }
-        });
-
-        // 发送配置快照
-        proc.send({
-            type: 'config_sync',
-            config: buildConfigSnapshotForAccount(latest.id)
-        });
 
         // 监听 Worker 消息：旧进程迟到消息不得作用于已换代的 Worker 记录
         proc.on('message', (msg) => {
@@ -510,12 +501,40 @@ function createWorkerManager(deps) {
 
             if (sameGeneration) {
                 delete workers[latest.id];
+                if (!wrk.stopping) deps.onRecoveryWorkerFailed?.(latest.id, wrk);
             }
         });
 
+        startOptions.onWorkerRegistered?.(worker);
+        try {
+            proc.send({ type: 'start', config: { code: latest.code, platform: latest.platform } });
+            proc.send({ type: 'config_sync', config: buildConfigSnapshotForAccount(latest.id) });
+        } catch {
+            log('错误', '账号启动指令未能送达', { accountId: String(latest.id), accountName: latest.name });
+            if (proc.persistentSession || workers[latest.id] !== worker || worker.stopping) return false;
+            // The scan owns this child. Wait for its actual exit before recovery can start another.
+            worker.stopping = true;
+            return new Promise(resolve => {
+                const finish = () => {
+                    clearTimeout(timer);
+                    proc.removeListener('exit', finish);
+                    resolve(false);
+                };
+                const timer = setTimeout(finish, 1000);
+                proc.once('exit', finish);
+                try {
+                    const terminated = proc.kill();
+                    if (terminated === false) finish();
+                    else if (terminated?.then) Promise.resolve(terminated).catch(finish);
+                } catch { finish(); }
+            });
+        }
+
         // 每次启动/重启后重新武装微信凭据保活。stopWorker 会清理旧任务，
         // 因此必须由新 Worker 生命周期重新建立，避免重启一次后保活永久消失。
-        if (typeof scheduleAccountRefresh === 'function') scheduleAccountRefresh(latest.id);
+        if (typeof scheduleAccountRefresh === 'function') scheduleAccountRefresh(latest.id, {
+            preserveRecovery: startOptions.preserveRecovery === true || startOptions.adoptOnly === true,
+        });
 
         if (persistentMode) return proc.ready.then(() => {
             if (workers[latest.id]?.process === proc && proc.sessionFacts?.game?.connected === true
@@ -528,29 +547,30 @@ function createWorkerManager(deps) {
     /**
      * 停止账号 Worker
      */
-    function stopWorker(accountId) {
+    function stopWorker(accountId, { preserveRecovery = false } = {}) {
+        if (!preserveRecovery) {
+            const key = String(accountId);
+            stopGenerations.set(key, (stopGenerations.get(key) || 0) + 1);
+            stopAccountRefresh?.(accountId);
+        }
         cancelBusinessRecovery(accountId);
         businessRecoveryHistory.delete(String(accountId));
         controlDiscoveryHistory.delete(String(accountId));
-        if (persistentMode) return stopPersistentSession(accountId);
+        if (persistentMode) return stopPersistentSession(accountId, { preserveRecovery: true });
         const wrk = workers[accountId];
-        if (!wrk) return;
+        if (!wrk || wrk.stopping) return;
 
         const targetProc = wrk.process;
         wrk.stopping = true;
 
-        // 停就停干净：清掉该账号的自动刷新/凭证保活/接管倒计时，
-        // 避免停止后定时器把账号自动拉起来影响后续操作
-        if (typeof stopAccountRefresh === 'function') stopAccountRefresh(accountId);
-
-        // 发送停止指令
-        wrk.process.send({ type: 'stop' });
+        // 已退出或关闭 IPC 时仍由强制清理收尾。
+        try { wrk.process.send({ type: 'stop' }); } catch { }
 
         // 1 秒后强制杀死
         scheduler.setTimeoutTask(`force_kill_${  accountId}`, 1000, () => {
             const current = workers[accountId];
             if (current && current.process === targetProc) {
-                current.process.kill();
+                try { current.process.kill(); } catch { }
                 // 记录即将删除而旧 proc 的 exit 可能迟到（甚至已被新记录
                 // 顶替后才会触发守卫跳过），必须在这里结算旧 RPC，否则
                 // 旧 promise 只能等早已被同名新任务覆盖的超时定时器。
@@ -565,66 +585,64 @@ function createWorkerManager(deps) {
     /**
      * 重启账号 Worker
      */
-    function restartWorker(account, { isCurrent = () => true } = {}) {
+    function restartWorker(account, { isCurrent = () => true, preserveRecovery = false, onWorkerRegistered } = {}) {
         if (!account || !isCurrent()) return false;
-        const accountId = account.id;
+        const accountId = String(account.id);
+        if (pendingRestarts.has(accountId)) return false;
+        if (!preserveRecovery && (persistentMode || workers[accountId])) stopAccountRefresh?.(accountId);
+        const stopGeneration = stopGenerations.get(accountId);
+        const canRestart = () => stopGenerations.get(accountId) === stopGeneration && isCurrent();
+        const start = latest => startWorker(latest, { preserveRecovery, onWorkerRegistered });
         if (persistentMode) return (async () => {
-            await stopPersistentSession(accountId);
-            const latest = findAccount(accountId);
-            return latest && isCurrent() ? await startWorker(latest) : false;
+            pendingRestarts.add(accountId);
+            try {
+                await stopPersistentSession(accountId, { preserveRecovery: true });
+                const latest = findAccount(accountId);
+                return latest && canRestart() ? await start(latest) : false;
+            } finally { pendingRestarts.delete(accountId); }
         })();
         const wrk = workers[accountId];
-
-        // 如果未运行，直接启动
-        if (!wrk) return startWorker(account);
+        if (!wrk) return start(account);
 
         const targetProc = wrk.process;
         let restarted = false;
+        let complete;
+        const completion = onWorkerRegistered && new Promise(resolve => { complete = resolve; });
+        pendingRestarts.add(accountId);
 
         const doRestart = () => {
-            if (restarted) return;
+            if (restarted) return false;
             restarted = true;
-            if (!isCurrent()) return false;
+            pendingRestarts.delete(accountId);
             const current = workers[accountId];
-            // 只有当前记录仍是本代次（或已无记录）时才清 restart_fallback，
-            // 避免另一个旧重启回调取消新代次已挂的同名定时器
-            if (!current || current.process === targetProc) {
-                scheduler.clear(`restart_fallback_${  accountId}`);
-            }
-            if (!current) return startWorker(account);
-            if (current.process !== targetProc) return;
-
-            settleWorkerRequests(current);
-            delete workers[accountId];
-            startWorker(account);
+            if (!current || current.process === targetProc) scheduler.clear(`restart_fallback_${accountId}`);
+            let started = false;
+            try {
+                if (canRestart() && (!current || current.process === targetProc)) {
+                    if (current) {
+                        settleWorkerRequests(current);
+                        delete workers[accountId];
+                    }
+                    started = start(findAccount(accountId) || account);
+                }
+            } catch (error) {
+                if (!complete) throw error;
+            } finally { complete?.(started); }
+            return started;
         };
 
-        const forceKill = () => {
-            if (!isCurrent()) return false;
-            const current = workers[accountId];
-            if (!current || current.process !== targetProc) return false;
-            try { current.process.kill(); } catch { }
-            settleWorkerRequests(current);
-            // kill 同步 exit 可能让 doRestart 先注册新 Worker：删除前重查
-            if (workers[accountId] === current) delete workers[accountId];
-            return true;
-        };
+        if (typeof targetProc.exitCode === 'number' || targetProc.signalCode) return doRestart();
 
-        // 如果进程已退出，直接重启
-        if (typeof targetProc.exitCode === 'number' || targetProc.signalCode) {
-            return doRestart();
-        }
-
-        // 先尝试正常停止，再等待退出事件
         targetProc.once('exit', doRestart);
-        stopWorker(accountId);
-
-        // 1500ms 超时回退
-        scheduler.setTimeoutTask(`restart_fallback_${  accountId}`, 1500, () => {
-            if (restarted) return;
-            forceKill();
+        scheduler.setTimeoutTask(`restart_fallback_${accountId}`, 1500, () => {
+            const current = workers[accountId];
+            if (canRestart() && current?.process === targetProc) {
+                try { targetProc.kill(); } catch { }
+            }
             doRestart();
         });
+        stopWorker(accountId, { preserveRecovery: true });
+        if (completion) return completion;
     }
 
     /**
@@ -632,8 +650,17 @@ function createWorkerManager(deps) {
      */
     function handleWorkerMessage(accountId, msg) {
         const wrk = workers[accountId];
-        if (!wrk) return;
+        if (!wrk || wrk.stopping) return;
 
+        if (msg.type === 'linked_planting_reminder') {
+            require('../services/linked-planting-reminder').relayPlantingReminder(String(accountId), msg, workers);
+            return;
+        }
+        if (msg.type === 'linked_harvest_ready' || msg.type === 'linked_harvest_actor') {
+            try { require('../services/linked-harvest').relayLinkedHarvest(String(accountId), msg, workers); }
+            catch { /* A missing binding or stopping worker leaves the small account waiting. */ }
+            return;
+        }
         if (msg.type === 'status_sync') {
             // 状态同步
             wrk.status = normalizeStatusForPanel(msg.data, accountId, wrk.name);
@@ -665,8 +692,11 @@ function createWorkerManager(deps) {
             }
 
             // 连接状态追踪和离线提醒
-            const isConnected = !!(msg.data && msg.data.connection && msg.data.connection.connected);
+            const game = wrk.sessionFacts?.game;
+            const isConnected = msg.data?.connection?.connected === true
+                && (!wrk.process.persistentSession || (game?.connected === true && game.terminal !== true));
             if (isConnected) {
+                deps.onRecoveryWorkerConnected?.(accountId, wrk);
                 wrk.disconnectedSince = 0;
                 wrk.offlineReminderTriggered = false;
                 wrk.autoDeleteTriggered = false;
@@ -765,14 +795,27 @@ function createWorkerManager(deps) {
             const message = msg.message || '';
             wrk.wsError = { code, message, at: Date.now() };
 
+            if (code === LOGIN_INIT_FAILED) {
+                addAccountLog('login_init_failed', '登录会话初始化失败，账号已停止', accountId, wrk.name);
+                stopWorkerForRecovery(accountId);
+                return;
+            }
             // Code 400 = 登录失效
             if (code === 400) {
                 addAccountLog('ws_400', `账号 ${  wrk.name  } 登录失效，请更新 Code`,
                     accountId, wrk.name);
-                if (typeof refreshAccountCode === 'function' && !credentialRefreshes.has(accountId)) {
+                if (deps.scheduleInvalidCodeRecovery) {
+                    if (deps.onRecoveryWorkerFailed?.(accountId, wrk)) stopWorkerForRecovery(accountId, true);
+                    else deps.scheduleInvalidCodeRecovery(accountId, () =>
+                        workers[accountId] === wrk && !wrk.stopping && !wrk.wsError
+                        && wrk.status?.connection?.connected === true);
+                } else if (typeof refreshAccountCode === 'function' && !credentialRefreshes.has(accountId)) {
+                    const generation = stopGenerations.get(String(accountId));
+                    const isCurrent = () => stopGenerations.get(String(accountId)) === generation
+                        && (!workers[accountId] || workers[accountId] === wrk) && !wrk.stopping;
                     const task = Promise.resolve(refreshAccountCode(accountId, 'ws_400'))
                         .then(ok => {
-                            if (!ok && typeof scheduleAutoRelogin === 'function') {
+                            if (!ok && isCurrent() && typeof scheduleAutoRelogin === 'function') {
                                 scheduleAutoRelogin(accountId, 'ws_400_refresh_failed');
                             }
                         })
@@ -785,6 +828,11 @@ function createWorkerManager(deps) {
         } else if (msg.type === 'account_kicked') {
             // 被踢下线
             const reason = msg.reason || '未知';
+            if (require('./client-runtime-version').isVersionKickout(msg.code, reason)) {
+                addAccountLog('client_update_required', '客户端版本过低，已停止账号，请更新后再启动', accountId, wrk.name);
+                stopWorkerForRecovery(accountId);
+                return;
+            }
             const actualStart = wrk.sessionFacts?.game?.firstLoginReadyAt || wrk.startedAt;
             const sessionMs = actualStart ? Date.now() - actualStart : 0;
             log('系统', `账号 ${  wrk.name  } 被踢下线，已自动停止账号`, {
@@ -802,10 +850,12 @@ function createWorkerManager(deps) {
                 `账号 ${  wrk.name  } 被踢下线，已自动停止`,
                 accountId, wrk.name, { reason, sessionEvidence: msg.sessionEvidence });
 
-            stopWorkerForRecovery(accountId);
+            const retry = deps.onRecoveryWorkerFailed?.(accountId, wrk, 'kickout', `kickout:${reason}`, sessionMs);
+            stopWorkerForRecovery(accountId, !!retry);
+            if (retry) return;
             const scheduledTakeover = typeof scheduleKickoutRelogin === 'function'
                 && scheduleKickoutRelogin(accountId, `kickout:${reason}`, sessionMs);
-            if (!scheduledTakeover && typeof scheduleAutoRelogin === 'function') {
+            if (!scheduledTakeover && !deps.scheduleInvalidCodeRecovery && typeof scheduleAutoRelogin === 'function') {
                 scheduleAutoRelogin(accountId, `kickout:${reason}`);
             }
         } else if (msg.type === 'ws_reconnect_failed') {
@@ -825,14 +875,15 @@ function createWorkerManager(deps) {
                 `账号 ${  wrk.name  } 连接多次重试失败，已自动停止`,
                 accountId, wrk.name, { reason });
 
-            stopWorkerForRecovery(accountId);
-            if (typeof scheduleAutoRelogin === 'function') {
+            const retry = deps.onRecoveryWorkerFailed?.(accountId, wrk);
+            stopWorkerForRecovery(accountId, !!retry);
+            if (!retry && typeof scheduleAutoRelogin === 'function') {
                 scheduleAutoRelogin(accountId, `ws_reconnect_failed:${reason}`);
             }
         } else if (msg.type === 'client_version_update') {
             const clientVersion = cleanText(msg.clientVersion);
             if (clientVersion && typeof updateSystemClientVersion === 'function') {
-                const changed = updateSystemClientVersion(clientVersion);
+                const changed = updateSystemClientVersion(clientVersion, findAccount(accountId)?.platform);
                 if (changed) {
                     log('系统', `已根据服务端 WebSocket 回包更新游戏版本: ${clientVersion}`, {
                         accountId: String(accountId), accountName: wrk.name
@@ -951,72 +1002,93 @@ function createWorkerManager(deps) {
             addAccountLog('session_event_gap', '连接事件记录存在缺口，已读取当前实际状态', accountId, account?.name || '');
             return;
         }
-        if (!account || event.accountId !== String(accountId)
+        if (!account || account.autoLogin === false || event.accountId !== String(accountId)
             || event.binding !== require('./session-registry').bindingIdentity(account)
             || event.credentialGeneration !== account.credentialGeneration) return;
         const wrk = workers[accountId];
         if (typeof deps.onSessionLifecycle === 'function') await deps.onSessionLifecycle(accountId, event, wrk);
         const latest = findAccount(accountId);
-        if (!latest || event.binding !== require('./session-registry').bindingIdentity(latest)
+        if (!latest || latest.autoLogin === false || event.binding !== require('./session-registry').bindingIdentity(latest)
             || event.credentialGeneration !== latest.credentialGeneration) return;
         const current = workers[accountId];
-        if (current && (current.sessionFacts?.host?.hostId !== event.hostId
+        if (current && (current.stopping || current.sessionFacts?.host?.hostId !== event.hostId
             || current.sessionFacts?.game?.connectionEpoch !== event.connectionEpoch)) return;
-        if (event.kind === 'kickout' || event.kind === 'reconnect_failed' || (event.kind === 'ws_error' && event.code === 400)) {
-            const message = event.kind === 'kickout' ? { type: 'account_kicked', reason: event.reason || '未知' }
-                : event.kind === 'ws_error' ? { type: 'ws_error', code: 400, message: '' }
+        if (event.kind === 'kickout' || event.kind === 'reconnect_failed' || (event.kind === 'ws_error' && isTerminalConnectionError(event.code))) {
+            const message = event.kind === 'kickout' ? { type: 'account_kicked', code: event.code, reason: event.reason || '未知' }
+                : event.kind === 'ws_error' ? { type: 'ws_error', code: event.code, message: '' }
                     : { type: 'ws_reconnect_failed', reason: '网络连接多次重试失败' };
             message.sessionEvidence = event;
-            if (current) handleWorkerMessage(accountId, message);
-            else if (event.kind === 'kickout' || event.kind === 'reconnect_failed') {
+            if (current) return handleWorkerMessage(accountId, message);
+            deps.onReplayedOffline?.(accountId);
+            if (event.kind === 'ws_error' && event.code === LOGIN_INIT_FAILED) {
+                stopAccountRefresh?.(accountId);
+                addAccountLog('login_init_failed', '登录会话初始化失败，账号已停止', accountId, account.name);
+            } else if (event.kind === 'ws_error' && event.code === 400) {
+                scheduleAutoRelogin?.(accountId, 'ws_400:replayed');
+            } else if (event.kind === 'kickout' || event.kind === 'reconnect_failed') {
+                if (event.kind === 'kickout' && require('./client-runtime-version').isVersionKickout(event.code, event.reason)) {
+                    stopAccountRefresh?.(accountId);
+                    addAccountLog('client_update_required', '客户端版本过低，请更新后再启动', accountId, account.name);
+                    return;
+                }
                 const reason = event.kind === 'kickout' ? `kickout:${  event.reason || '未知'}` : 'ws_reconnect_failed:replayed';
                 addAccountLog(event.kind === 'kickout' ? 'kickout_stop' : 'ws_reconnect_failed',
                     '已恢复管理停机期间的真实连接事件', accountId, account.name, { reason: event.reason, sessionEvidence: event });
                 const sessionMs = Math.max(0, event.observedAt - (event.firstLoginReadyAt || event.loginReadyAt || event.observedAt));
                 const scheduled = event.kind === 'kickout' && typeof scheduleKickoutRelogin === 'function'
                     && scheduleKickoutRelogin(accountId, reason, sessionMs);
-                if (!scheduled) scheduleAutoRelogin?.(accountId, reason);
+                if (!scheduled && (event.kind !== 'kickout' || !deps.scheduleInvalidCodeRecovery)) scheduleAutoRelogin?.(accountId, reason);
             }
         }
     }
 
-    function stopWorkerForRecovery(accountId) {
-        const result = stopWorker(accountId);
+    function stopWorkerForRecovery(accountId, preserveRecovery = false) {
+        const result = stopWorker(accountId, { preserveRecovery });
         if (result && typeof result.catch === 'function') result.catch(() => {
             log('错误', '连接停止确认未完成，账号发送权限已撤销', { accountId: String(accountId) });
         });
     }
 
-    async function stopPersistentSession(accountId) {
+    async function stopPersistentSession(accountId, { preserveRecovery = false } = {}) {
         cancelBusinessRecovery(accountId);
         businessRecoveryHistory.delete(String(accountId));
         controlDiscoveryHistory.delete(String(accountId));
         const account = findAccount(accountId); const wrk = workers[accountId];
         if (wrk) wrk.stopping = true;
-        stopAccountRefresh?.(accountId);
+        if (!preserveRecovery) stopAccountRefresh?.(accountId);
         // Revoke the canonical fence synchronously, even without a proxy record.
-        if (account) deps.store.addOrUpdateAccount({ id: accountId }, { revokeSession: true });
+        if (account) {
+            deps.store.addOrUpdateAccount({ id: accountId }, { revokeSession: true });
+            if (preserveRecovery) deps.onRecoverySessionReplaced?.(accountId, account.sessionGeneration,
+                findAccount(accountId)?.sessionGeneration);
+        }
         try {
+            const registry = require('./session-registry');
+            // The control channel can close just before delivering the revoke
+            // reply. Even then a verified exit plus a free lock resolves closure.
+            const closeHost = async (revoke, descriptor) => {
+                let failed;
+                try { await revoke(); } catch (error) { failed = error; }
+                const previous = descriptor();
+                if (previous) await registry.waitForSessionRelease(dataDir, accountId, previous);
+                if (!failed) return;
+                if (!account) throw failed;
+                const found = registry.descriptorFor(dataDir, account);
+                const hostGone = found.state === 'absent' || (found.state === 'stale'
+                    && !registry.processIsLive(found.descriptor?.pid, found.descriptor?.starttime));
+                if (!hostGone || registry.lockIsHeld(found.paths.lock)) throw failed;
+            };
             if (wrk?.process?.persistentSession) {
-                try {
-                    await wrk.process.kill();
-                } catch (error) {
-                    if (!account) throw error;
-                    // A terminal host may have exited before its proxy observed the exit.
-                    // Allow a restart only after the registry and lock confirm it is gone.
-                    const registry = require('./session-registry');
-                    const found = registry.descriptorFor(dataDir, account);
-                    const hostGone = found.state === 'absent' || (found.state === 'stale'
-                        && !registry.processIsLive(found.descriptor?.pid, found.descriptor?.starttime));
-                    if (!hostGone || registry.lockIsHeld(found.paths.lock)) throw error;
-                }
+                await closeHost(() => wrk.process.kill(), () => wrk.process.descriptor);
             }
             else if (account) {
-                const found = await require('./session-registry').connectSession(dataDir, account);
+                const found = await registry.connectSession(dataDir, account);
                 if (found.state === 'present') {
-                    try { await found.client.call('revoke'); } finally { found.client.close(); }
+                    await closeHost(async () => {
+                        try { await found.client.call('revoke'); } finally { found.client.close(); }
+                    }, () => found.descriptor);
                 } else if (found.state === 'unknown' || (found.state === 'stale'
-                    && require('./session-registry').processIsLive(found.descriptor?.pid, found.descriptor?.starttime)))
+                    && registry.processIsLive(found.descriptor?.pid, found.descriptor?.starttime)))
                     throw new Error('Existing account session could not be verified for stop');
             }
         } finally {
@@ -1028,6 +1100,12 @@ function createWorkerManager(deps) {
     async function tryAdoptAccountSession(accountOrId, options = {}) {
         if (!persistentMode) return { state: 'absent' };
         const id = String(typeof accountOrId === 'object' ? accountOrId.id : accountOrId);
+        const checkConnection = facts => {
+            const game = facts?.game;
+            if (game?.terminal === true || game?.connected === false) return { state: 'offline', facts };
+            if (game?.connected !== true) return { state: 'unknown' };
+            return null;
+        };
         if (sessionStarts.has(id)) return sessionStarts.get(id);
         const task = (async () => {
             let account = findAccount(id);
@@ -1044,8 +1122,9 @@ function createWorkerManager(deps) {
                     if (!ownsExisting()) return { state: 'cancelled' };
                     let actual = await sessionProcess.refreshSession(); verified = actual;
                     if (!ownsExisting()) return { state: 'cancelled' };
-                    if (options.connectedOnly && (actual.facts.game.connected !== true || actual.facts.game.terminal === true)) return { state: 'offline', facts: actual.facts };
-                    if (actual.facts.game.terminal === true) { await stopPersistentSession(id); return { state: 'absent', recoveredOffline: true }; }
+                    const state = checkConnection(actual?.facts);
+                    if (state && (options.connectedOnly || state.state === 'unknown')) return state;
+                    if (actual.facts.game.terminal === true) { await stopPersistentSession(id, { preserveRecovery: true }); return { state: 'absent', recoveredOffline: true }; }
                     if (actual.facts.business?.ready !== true) actual = await sessionProcess.reloadBusiness();
                     if (!ownsExisting()) return { state: 'cancelled' };
                     existing.sessionFacts = actual.facts;
@@ -1084,9 +1163,10 @@ function createWorkerManager(deps) {
             let actual;
             try { actual = await found.client.call('status'); } finally { found.client.close(); }
             if (options.isCurrent && !options.isCurrent()) return { state: 'cancelled' };
-            if (options.connectedOnly && (actual.facts.game.connected !== true || actual.facts.game.terminal === true)) return { state: 'offline', facts: actual.facts };
+            const state = checkConnection(actual?.facts);
+            if (state && (options.connectedOnly || state.state === 'unknown')) return state;
             if (actual.facts.game.terminal === true) {
-                await stopPersistentSession(id); return { state: 'absent', recoveredOffline: true };
+                await stopPersistentSession(id, { preserveRecovery: true }); return { state: 'absent', recoveredOffline: true };
             }
             if (existing) {
                 if (workers[id] !== existing) return { state: 'cancelled' };
@@ -1132,8 +1212,7 @@ function createWorkerManager(deps) {
                 const history = (restartHistory.get(accountId) || [])
                     .filter(at => now - at < 60 * 60 * 1000);
                 if (history.length >= WATCHDOG_MAX_RESTARTS) {
-                    wrk.stopping = true;
-                    if (!persistentMode) stopWorkerForRecovery(accountId);
+                    stopWorkerForRecovery(accountId);
                     log('错误', `账号 ${wrk.name} Worker 连续无响应，已停止自动重启`, {
                         accountId, accountName: wrk.name
                     });
@@ -1201,11 +1280,28 @@ function createWorkerManager(deps) {
         });
     }
 
+    function canCleanStoppedAccount(account) {
+        const id = String(account.id);
+        if (workers[id] || sessionStarts.has(id) || pendingRestarts.has(id)) return false;
+        if (!persistentMode) return true;
+        const registry = require('./session-registry');
+        const paths = registry.pathsFor(dataDir, id);
+        try {
+            if (registry.lockIsHeld(paths.lock)) return false;
+            let host;
+            try { host = registry.privateJson(paths.descriptor); }
+            catch (error) { return error.code === 'ENOENT'; }
+            return host?.version === 1 && host.accountId === id && Number.isSafeInteger(host.pid)
+                && typeof host.starttime === 'string' && !!host.starttime
+                && !registry.processIsLive(host.pid, host.starttime);
+        } catch { return false; }
+    }
+
     return {
         startWorker,
         stopWorker,
         restartWorker,
-        callWorkerApi, tryAdoptAccountSession, detachAll
+        callWorkerApi, tryAdoptAccountSession, detachAll, canCleanStoppedAccount
     };
 }
 

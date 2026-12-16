@@ -1237,7 +1237,7 @@ function createWxLoginReminderService(deps = {}) {
       localTtlMs: LOCAL_SESSION_TTL_MS,
       state: entry.state,
       detail: entry.detail || '',
-      qrBase64: entry.qrBase64 || '',
+      qrBase64: entry.state === 'pending' ? entry.qrBase64 || '' : '',
       // 服务端按魔数嗅探出的真实图片类型（前端 dataURL 用；缺省回退 PNG）。
       qrMimeType: entry.qrMimeType || 'image/png',
       pushed: entry.pushed === true,
@@ -1431,7 +1431,7 @@ function createWxLoginReminderService(deps = {}) {
       && pendingByAccount.get(String(accountId))?.sessionId === sessionId;
     try {
       return await completeRescan({
-        accountId, sessionId, openid, owner: snapshot.owner, isCurrent,
+        accountId, sessionId, openid, owner: snapshot.owner, isCurrent, reminder: self,
       });
     } catch (error) {
       return { ok: false, error: sanitizeErrorText(error && error.message) || '保存扫码凭据失败' };
@@ -1536,7 +1536,8 @@ function createWxLoginReminderService(deps = {}) {
       if (String(entry.sessionId) === String(sessionId)) imageTokens.delete(token);
     }
     const pending = pendingByAccount.get(key);
-    if (pending && pending.sessionId === String(sessionId)) {
+    // 图片作废时，守望可能仍在换码或提交登录。等完整结果再结束页面轮询。
+    if (pending && pending.sessionId === String(sessionId) && pending.state !== 'saving') {
       pending.state = 'saved';
     }
   }

@@ -5,8 +5,18 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 const props = defineProps<{ automation: any, state: any, shops: Record<string, any>, loading: boolean, optionsError: string, saving: boolean, policyError: string }>()
 const emit = defineEmits<{ save: [policy: Record<string, any>], retryPolicy: [], load: [shopId: string, force?: boolean] }>()
 const draft = ref<Record<string, any>>({})
-watch(() => props.automation, (value) => {
-  draft.value = value ? { ...value.policy, smartFeed: value.policy.smartFeed === true, mallGift: value.policy.mallGift === true } : {}
+watch(() => props.automation?.revision, () => {
+  const value = props.automation
+  draft.value = value
+    ? {
+        ...value.policy,
+        upgradeAdditional: (value.policy.upgradeAdditional || []).map((row: any) => ({ ...row })),
+        marketItemIds: [...(value.policy.marketItemIds || [])],
+        smartFeed: value.policy.smartFeed === true,
+        smartFeedThreshold: value.policy.smartFeedThreshold ?? 0,
+        mallGift: value.policy.mallGift === true,
+      }
+    : {}
 }, { immediate: true })
 const opened = ref(false)
 watch([opened, () => draft.value.shopId], ([open, id]) => {
@@ -34,6 +44,65 @@ const cubChoices = computed(() => {
 const selectedCub = computed(() => cubChoices.value.find(row => row.id === draft.value.cubId))
 const rooms = computed(() => (props.state?.facilities || []).filter((row: any) =>
   row.active && row.ranch && (!selectedCub.value || row.ranch.husbandryType === selectedCub.value.type)))
+const upgradeFacilities = computed(() => (props.state?.facilities || []).filter((row: any) =>
+  row.active && [6, 7, 8].includes(row.moduleType) && Number.isInteger(row.maxLevel)))
+const upgradeFacility = computed(() => upgradeFacilities.value.find((row: any) => row.id === draft.value.upgradeFacilityId))
+function availableLevels(facility: any, targetLevel: number) {
+  if (!facility)
+    return []
+  const first = Math.max(2, Math.min(facility.level + 1, targetLevel || facility.level + 1))
+  return Array.from({ length: Math.max(0, facility.maxLevel - first + 1) }, (_, offset) => first + offset)
+}
+const upgradeLevels = computed(() => availableLevels(upgradeFacility.value, draft.value.upgradeTargetLevel))
+function upgradeById(id: string) {
+  return upgradeFacilities.value.find((row: any) => row.id === id)
+}
+function chosenUpgrade(id: string, except = -1) {
+  return (except >= 0 && draft.value.upgradeFacilityId === id)
+    || draft.value.upgradeAdditional.some((item: any, i: number) => i !== except && item.facilityId === id)
+}
+const extraFacilities = computed<{ facilityId: string, targetLevel: number }[]>(() => draft.value.upgradeAdditional || [])
+const moreUpgrades = computed(() => draft.value.upgradeAdditional?.length < 15
+  && upgradeFacilities.value.some((row: any) => row.level < row.maxLevel && row.id !== draft.value.upgradeFacilityId && !chosenUpgrade(row.id)))
+const upgradePending = computed(() => props.state?.upgradePending ?? props.automation?.upgradePending)
+const giantStock = computed(() => {
+  const counts = { coop: 0n, shed: 0n }
+  for (const cub of props.state?.cubs || []) {
+    if (!cub.giantCub || cub.locked)
+      continue
+    if (cub.husbandryType === 1)
+      counts.coop += BigInt(cub.count)
+    else if (cub.husbandryType === 2)
+      counts.shed += BigInt(cub.count)
+  }
+  return counts
+})
+const market = computed(() => props.shops['7'])
+const marketChoices = computed(() => {
+  const items = new Map([['80011', '有机化肥(1小时)'], ['80012', '有机化肥(4小时)'], ['80013', '有机化肥(8小时)']])
+  for (const card of market.value?.goods || [])
+    items.set(card.reward.id, card.reward.name)
+  for (const id of draft.value.marketItemIds || []) {
+    if (!items.has(id))
+      items.set(id, `已保存物品 #${id}`)
+  }
+  return [...items].map(([id, name]) => ({ id, name }))
+})
+const marketRate = computed({
+  get: () => draft.value.marketDiscount / 10,
+  set: (v: number) => { draft.value.marketDiscount = Math.round(v * 10) },
+})
+const marketLimits = [
+  { key: 'marketDungLimit', name: '便便', id: '7002' },
+  { key: 'marketTicketLimit', name: '金券', id: '1007' },
+  { key: 'marketPineLimit', name: '松果', id: '1008' },
+]
+const marketConfigured = computed(() => draft.value.marketItemIds?.length
+  && marketLimits.some(item => draft.value[item.key] > 0))
+function previewMarket(checked: boolean) {
+  if (checked)
+    emit('load', '7', true)
+}
 const catalogue = computed(() => props.shops[draft.value.shopId]?.goods)
 const goods = computed(() => (catalogue.value || []).filter((row: any) => row.available && row.price))
 const selectedGood = computed(() => goods.value.find((row: any) => row.id === draft.value.goodsId))
@@ -52,7 +121,8 @@ const buyOwner = computed(() => {
   return managedRoom(props.automation?.targetTypes?.goods?.[draft.value.goodsId] ?? cubChoices.value.find(row => row.id === itemId)?.type)
 })
 const fixedPlacement = computed(() => draft.value.placeEnabled && !placeOwner.value)
-const feedPurchaseOwned = computed(() => draft.value.smartFeed
+const managesGrass = computed(() => draft.value.smartFeed || draft.value.growGrass)
+const feedPurchaseOwned = computed(() => managesGrass.value
   && draft.value.shopId === '6' && draft.value.goodsId === '10001')
 const fixedPurchase = computed(() => draft.value.buyEnabled && !buyOwner.value && !feedPurchaseOwned.value)
 const manualPlacement = computed(() => manualStockBudget.value || fixedPlacement.value)
@@ -82,6 +152,12 @@ function changeGood(id: string) {
 }
 function save() {
   const policy = { ...draft.value }
+  if ((!policy.smartFeed || policy.growGrass) && (!Number.isInteger(policy.smartFeedThreshold)
+    || policy.smartFeedThreshold < 0 || policy.smartFeedThreshold > 1000000000)) {
+    policy.smartFeedThreshold = props.automation?.policy.smartFeedThreshold ?? 0
+  }
+  if (!policy.upgradeEnabled)
+    policy.upgradeAdditional = policy.upgradeAdditional.filter((row: any) => row.facilityId && row.targetLevel)
   if (feedPurchaseOwned.value && (!Number.isInteger(policy.purchaseCount) || policy.purchaseCount < 1 || policy.purchaseCount > 99))
     policy.purchaseCount = props.automation?.policy?.purchaseCount ?? 1
   emit('save', policy)
@@ -101,6 +177,7 @@ const routineActions = [
   { key: 'sellProducts', name: '自动出售剩余可售产物' },
   { key: 'friendSteal', name: '自动偷取好友牧场产物' },
   { key: 'friendClean', name: '自动帮好友清理牧场' },
+  { key: 'friendMosquito', name: '自动在指定好友牧场放蚊子' },
 ]
 </script>
 
@@ -121,14 +198,9 @@ const routineActions = [
           <input v-model="draft.enabled" class="automation-switch" type="checkbox" role="switch">
           <span>启用牧场自动化</span>
         </label>
-        <label class="automation-interval">
-          <span>整轮巡检间隔</span>
-          <input v-model.number="draft.intervalMinutes" type="number" min="2" max="60" required>
-          <span class="automation-unit">分钟</span>
-        </label>
       </div>
       <p class="automation-note">
-        自家项目轮流巡检。项目较多或请求预算不足时，实际轮巡时间会延长。
+        自家牧场跟随农场的随机巡查。动物生产、成熟或牧草即将耗尽时，「牧场」会提前到点检查。
       </p>
 
       <div class="automation-cards">
@@ -144,10 +216,20 @@ const routineActions = [
             </label>
           </div>
           <p class="automation-card-copy">
-            先放养背包里匹配的幼崽，优先最高等级。{{ draft.buyMissingCubs ? '库存不足时按空位、余额和限购补购。' : '当前只用库存。' }}
+            {{ draft.useGiantCubs ? '巨大幼崽优先，同类优先最高等级。' : '先放养背包里匹配的普通幼崽，优先最高等级。' }}{{ draft.buyMissingCubs ? '库存不足时按空位、余额和限购补购。' : '当前只用库存。' }}
           </p>
           <p v-if="!draft.enabled && !stocking" class="automation-note">
             开启补栏时会同时启用牧场自动化。
+          </p>
+          <label class="automation-control">
+            <input v-model="draft.useGiantCubs" type="checkbox" :disabled="!stocking">
+            <span>优先放养仓库中的巨大幼崽</span>
+          </label>
+          <p v-if="giantStock.coop || giantStock.shed" class="automation-note">
+            未锁定的巨大幼崽 · 窝 {{ giantStock.coop }} 只 · 棚 {{ giantStock.shed }} 只
+          </p>
+          <p v-if="stocking && draft.useGiantCubs" class="automation-note">
+            只放养与栏舍匹配的巨大幼崽。普通幼崽随后补位，补购只买普通幼崽。
           </p>
           <p v-if="stocking && (!draft.stockCoop || !draft.stockShed)" class="automation-note">
             当前仅管理{{ draft.stockCoop ? '窝' : '棚' }}。
@@ -189,13 +271,53 @@ const routineActions = [
               <span>智能供草</span>
             </label>
           </div>
-          <p class="automation-card-copy">
-            按动物占栏比例计算牧草目标储备。有缺口时先用库存，库存不足再用金券补购，无需填写预算。
+          <template v-if="!draft.growGrass">
+            <label v-if="draft.smartFeed" class="automation-field">
+              <span>余草不超过多少份时补满</span>
+              <input v-model.number="draft.smartFeedThreshold" type="number" min="0" max="1000000000" step="1" required>
+            </label>
+            <p class="automation-card-copy">
+              有动物时，按每台牧草机的余量判断。填 0 表示用空再补，填 20 表示剩 20 份或更少就补满。库存不足时用金券补购缺口，余额或商店额度不足时先投喂已有的牧草。
+            </p>
+          </template>
+          <label class="automation-control automation-card-toggle">
+            <input v-model="draft.growGrass" class="automation-switch" type="checkbox" role="switch">
+            <span>农场自种牧草并自动补草</span>
+          </label>
+          <template v-if="draft.growGrass">
+            <p class="automation-note">
+              请开启农场自动种植和收获。有动物时合计未锁定牧草与机内余草，低于起种量后用空地补种，达到停止量后停种。
+              先用库存种子，金币上限为 0 时不补购。
+            </p>
+            <div class="automation-config-grid">
+              <label class="automation-field"><span>低于多少起种</span>
+                <input v-model.number="draft.grassLow" type="number" min="1" max="999999999" required>
+              </label>
+              <label class="automation-field"><span>达到多少停种</span>
+                <input v-model.number="draft.grassTarget" type="number" :min="draft.grassLow + 1" max="1000000000" required>
+              </label>
+              <label class="automation-field"><span>最多同时种几块</span>
+                <input v-model.number="draft.grassMaxPlots" type="number" min="1" max="99" required>
+              </label>
+              <label class="automation-field"><span>每日购种金币上限</span>
+                <input v-model.number="draft.grassSeedDailyGold" type="number" min="0" max="1000000000" required>
+              </label>
+            </div>
+            <p class="automation-note">
+              预计每块 20 份，约 10 分钟成熟。遵守四格预留、限定土地和跳过名单。收获后按机器剩余容量添加，暂停用金券购买成品牧草。
+            </p>
+            <p v-if="automation.forage?.ready || automation.usage?.['forage:1001']" class="automation-note">
+              <span v-if="automation.forage?.ready">上次储备 {{ automation.forage.stored }} 份 · {{ automation.forage.active ? '补种中' : '暂不补种' }}</span>
+              <span v-if="automation.usage?.['forage:1001']"> 今日购种已占用 {{ automation.usage['forage:1001'] }} 金币</span>
+            </p>
+            <p v-if="automation.forageOrderPending" class="automation-notice" role="status">
+              购种结果待核对，今天暂停补购，仍可使用已确认的库存种子。
+            </p>
+          </template>
+          <p v-if="managesGrass" class="automation-notice" role="status">
+            库存补草规则暂停，指定购买牧草也会暂停。关闭智能供草和自种牧草后恢复已启用且配置完整的规则。
           </p>
-          <p v-if="draft.smartFeed" class="automation-notice" role="status">
-            库存补草规则暂停，指定购买牧草也会暂停。关闭智能供草可恢复已启用且配置完整的规则。
-          </p>
-          <p v-if="draft.smartFeed && !draft.enabled" class="automation-note">
+          <p v-if="managesGrass && !draft.enabled" class="automation-note">
             启用牧场自动化后才会供草。
           </p>
           <details class="automation-disclosure automation-grass-rules">
@@ -204,11 +326,11 @@ const routineActions = [
             </summary>
             <div class="automation-disclosure-content">
               <label class="automation-control">
-                <input v-model="draft.grassEnabled" type="checkbox"><span>使用库存自动补草</span>
+                <input v-model="draft.grassEnabled" type="checkbox"><span>牧草机用空后使用库存补草</span>
               </label>
               <div class="automation-grid">
-                <label class="automation-field"><span>每日最多使用</span><input v-model.number="draft.grassDailyLimit" type="number" min="0" max="1000000000" :required="draft.grassEnabled && !draft.smartFeed"></label>
-                <label class="automation-field"><span>至少保留牧草</span><input v-model.number="draft.grassReserve" type="number" min="0" max="1000000000" :required="draft.grassEnabled && !draft.smartFeed"></label>
+                <label class="automation-field"><span>每日最多使用</span><input v-model.number="draft.grassDailyLimit" type="number" min="0" max="1000000000" :required="draft.grassEnabled && !managesGrass"></label>
+                <label class="automation-field"><span>至少保留牧草</span><input v-model.number="draft.grassReserve" type="number" min="0" max="1000000000" :required="draft.grassEnabled && !managesGrass"></label>
               </div>
             </div>
           </details>
@@ -222,12 +344,42 @@ const routineActions = [
             <input v-model="draft[action.key]" type="checkbox"><span>{{ action.name }}</span>
           </label>
         </div>
+        <section v-if="draft.friendMosquito" class="space-y-2">
+          <div class="automation-routine-grid">
+            <label class="automation-field">
+              <span>好友 GID</span>
+              <input v-model.trim="draft.mosquitoTarget" inputmode="numeric" required pattern="[1-9][0-9]{0,18}" maxlength="19" placeholder="填写一位好友的 GID">
+            </label>
+            <label class="automation-field">
+              <span>每日上限（次）</span>
+              <input v-model.number="draft.mosquitoDailyLimit" type="number" min="1" max="3" step="1" required>
+            </label>
+          </div>
+          <p class="automation-note">
+            保存并启用后，利用帮助时段每次放一只，遵守黑名单、静默时段和游戏剩余次数。更换目标不会重置当日用量。
+          </p>
+          <p v-if="automation.mosquitoPending" class="automation-note" role="status">
+            上次放蚊子结果未确认，已暂停捣乱。再次访问原好友牧场时会核对新增的蚊子。
+          </p>
+        </section>
         <p v-if="draft.sellProducts" class="automation-note">
-          收获后优先出售未锁定、售价已确认的产物，并为进行中的鸡蛋任务留出需要的数量。
+          收获后优先出售普通和巨大化产物，按每批未锁定库存的当前报价结算。可放养的幼崽和鸡蛋任务所需的数量会保留。
         </p>
         <p v-if="draft.friendSteal || draft.friendClean" class="automation-note">
-          好友牧场单独计时，每轮巡查一位好友并执行已开启的操作。沿用好友黑名单和静默时段。
+          好友清理与农场共用「帮助」时段。农场帮助经验满后，牧场仍会清理，所得牧场经验按本次清理回执记录。「偷产物」根据好友动物的生产时间和货架采摘延迟独立安排。成熟时间不可见时，牧场会择时分批探访。两项都遵守好友黑名单和静默时段。
         </p>
+        <details v-if="draft.friendSteal" class="automation-note">
+          <summary>好友产物复查时间（{{ automation.friendMaturities?.length || 0 }}）</summary>
+          <div v-for="row in automation.friendMaturities" :key="row.gid">
+            {{ row.name }} · {{ new Date(row.at).toLocaleString() }}
+          </div>
+          <p v-if="!automation.friendMaturities?.length">
+            尚未观察到可定时复查的产物。
+          </p>
+          <BaseButton type="button" size="sm" variant="text" :disabled="saving" @click="emit('retryPolicy')">
+            刷新复查时间
+          </BaseButton>
+        </details>
       </fieldset>
 
       <div class="automation-rule-list">
@@ -241,7 +393,7 @@ const routineActions = [
               <label class="automation-control"><input v-model="draft.placeEnabled" type="checkbox"><span>使用库存自动放养</span></label>
               <label class="automation-field"><span>放养幼崽</span>
                 <select :value="draft.cubId" @change="changeCub(($event.target as HTMLSelectElement).value)">
-                  <option value="">{{ cubChoices.length ? '选择幼崽' : (loading ? '正在读取幼崽…' : state ? '暂无可选幼崽' : '库存尚未读到') }}</option>
+                  <option value="">{{ cubChoices.length ? '选择幼崽' : (loading ? '正在读取幼崽…' : state ? '暂无可选幼崽' : '请刷新库存') }}</option>
                   <option v-if="draft.cubId && !selectedCub" :value="draft.cubId">已保存的幼崽（当前不可用）</option>
                   <option v-for="cub in cubChoices" :key="cub.id" :value="cub.id">{{ cub.name }} · 可用 {{ cub.count }}{{ cub.count === 0n ? '（补货后放养）' : '' }}</option>
                 </select>
@@ -251,7 +403,7 @@ const routineActions = [
               </p>
               <label class="automation-field"><span>栏舍</span>
                 <select v-model="draft.ranchId">
-                  <option value="">{{ rooms.length ? '选择栏舍' : state ? '没有匹配的已启用栏舍' : '栏舍尚未读到' }}</option>
+                  <option value="">{{ rooms.length ? '选择栏舍' : state ? '没有匹配的已启用栏舍' : '请刷新栏舍' }}</option>
                   <option v-if="draft.ranchId && !rooms.some((room: any) => room.id === draft.ranchId)" :value="draft.ranchId">已保存的栏舍（当前不可用）</option>
                   <option v-for="room in rooms" :key="room.id" :value="room.id">{{ room.name }} · {{ room.ranch.count }}/{{ room.ranch.capacity }}{{ room.ranch.count >= room.ranch.capacity ? '（已满）' : '' }}</option>
                 </select>
@@ -263,7 +415,7 @@ const routineActions = [
               <label class="automation-field"><span>商店</span><select :value="draft.shopId" @change="changeShop(($event.target as HTMLSelectElement).value)"><option value="5">幼崽商店</option><option value="6">饲料商店</option></select></label>
               <label class="automation-field"><span>商品</span>
                 <select :value="draft.goodsId" @change="changeGood(($event.target as HTMLSelectElement).value)">
-                  <option value="">{{ goods.length ? '选择商品' : loading ? '正在读取商品…' : catalogue ? '当前没有可购商品' : '商店尚未读到' }}</option>
+                  <option value="">{{ goods.length ? '选择商品' : loading ? '正在读取商品…' : catalogue ? '当前没有可购商品' : '请刷新商店' }}</option>
                   <option v-if="draft.goodsId && !selectedGood" :value="draft.goodsId">已保存的商品（当前不可用）</option>
                   <option v-for="good in goods" :key="good.id" :value="good.id">{{ good.reward.name }} · {{ good.price.name }} × {{ good.price.count }}</option>
                 </select>
@@ -272,7 +424,7 @@ const routineActions = [
                 <input v-model.number="draft.purchaseCount" type="number" :min="feedPurchaseOwned ? undefined : 1" :max="feedPurchaseOwned ? undefined : 99" :step="feedPurchaseOwned ? 'any' : 1" :required="!feedPurchaseOwned">
               </label>
               <p v-if="draft.buyEnabled && feedPurchaseOwned" class="automation-notice" role="status">
-                智能供草已接管牧草，指定牧草购买暂停。
+                {{ draft.growGrass ? '自种牧草' : '智能供草' }}已接管牧草，指定牧草购买暂停。
               </p>
             </fieldset>
           </div>
@@ -289,7 +441,7 @@ const routineActions = [
               指定购买需选商品并填写每日上限。
             </p>
             <p v-if="draft.buyEnabled && feedPurchaseOwned" class="automation-note">
-              仍可为指定牧草购买保存额度，智能供草期间暂停使用。
+              仍可为指定牧草购买保存额度，{{ draft.growGrass ? '自种牧草' : '智能供草' }}期间暂停使用。
             </p>
             <div class="automation-config-grid">
               <template v-if="manualPlacement">
@@ -297,7 +449,7 @@ const routineActions = [
                 <label class="automation-field"><span>每种幼崽至少保留</span><input v-model.number="draft.cubReserve" type="number" min="0" max="1000000000" required></label>
               </template>
               <template v-if="manualPurchase || (draft.buyEnabled && feedPurchaseOwned)">
-                <label class="automation-field"><span>允许消耗的货币</span><select v-model="draft.currencyId"><option v-if="!state?.currencies?.length" :value="draft.currencyId">余额尚未读到</option><option v-for="coin in state?.currencies || []" :key="coin.id" :value="coin.id" :disabled="fixedPurchase && !!selectedGood && coin.id !== selectedGood.price.id">{{ coin.name }} · 可用 {{ coin.available }}</option></select></label>
+                <label class="automation-field"><span>允许消耗的货币</span><select v-model="draft.currencyId"><option v-if="!state?.currencies?.length" :value="draft.currencyId">请刷新余额</option><option v-for="coin in state?.currencies || []" :key="coin.id" :value="coin.id" :disabled="fixedPurchase && !!selectedGood && coin.id !== selectedGood.price.id">{{ coin.name }} · 可用 {{ coin.available }}</option></select></label>
                 <label class="automation-field"><span>每日最多花费</span><input v-model.number="draft.currencyDailyLimit" type="number" :min="manualStockBudget && draft.buyMissingCubs ? 1 : 0" max="1000000000" :required="manualPurchase"></label>
                 <label class="automation-field"><span>至少保留货币</span><input v-model.number="draft.currencyReserve" type="number" min="0" max="1000000000" :required="manualPurchase"></label>
               </template>
@@ -308,6 +460,129 @@ const routineActions = [
           </div>
         </details>
       </div>
+
+      <section class="automation-card" aria-label="牧场集市">
+        <div class="automation-card-heading automation-market-heading">
+          <label class="automation-control automation-card-toggle">
+            <input
+              v-model="draft.marketEnabled" class="automation-switch" type="checkbox" role="switch"
+              @change="previewMarket(($event.target as HTMLInputElement).checked)"
+            >
+            <span>集市自动兑换</span>
+          </label>
+          <BaseButton type="button" variant="secondary" :loading="loading" @click="emit('load', '7', true)">
+            查看本轮货架
+          </BaseButton>
+        </div>
+        <p class="automation-note">
+          神秘商店开放时，只兑换选中的物品。每种每轮最多一单，按实时售价、剩余限购和可用余额缩量。
+        </p>
+        <div v-if="market" class="automation-note" role="status">
+          <p v-if="market.status !== 'open'">
+            集市未开放或已换轮，请在开放时间重新查看。
+          </p>
+          <p v-else-if="!market.goods.length">
+            本轮没有可核实的商品。
+          </p>
+          <p v-for="card in market.goods" :key="card.id">
+            {{ card.shelf }} · {{ card.reward.name }} × {{ card.reward.count }} · {{ card.price.count }} {{ card.price.name }}
+            {{ card.terms.price !== card.terms.base ? `（原价 ${card.terms.base}）` : '' }}
+            {{ card.terms.remaining !== null ? `剩余 ${card.terms.remaining} 份` : '' }}
+            {{ card.held === 'confirmed' ? ' · 本轮已兑换' : card.held ? ' · 结果待核对，本轮不重试' : !card.terms.permitted ? ' · 条件未满足' : '' }}
+          </p>
+        </div>
+        <template v-if="draft.marketEnabled">
+          <p v-if="!marketConfigured" class="automation-note">
+            请勾选物品，并为对应币种设置大于 0 的每日上限。
+          </p>
+          <p v-if="!draft.enabled" class="automation-note">
+            保存后需启用牧场自动化才会兑换。
+          </p>
+          <div class="automation-grid">
+            <label v-for="item in marketChoices" :key="item.id" class="automation-control">
+              <input v-model="draft.marketItemIds" type="checkbox" :value="item.id">
+              <span>{{ item.name }}</span>
+            </label>
+          </div>
+          <div class="automation-config-grid">
+            <label class="automation-field"><span>最高折扣（折）</span>
+              <input v-model.number="marketRate" type="number" min="0.1" max="10" step="0.1" required>
+            </label>
+            <label class="automation-field"><span>每种每轮最多（份）</span>
+              <input v-model.number="draft.marketPerItem" type="number" min="1" max="99" required>
+            </label>
+            <label v-for="item in marketLimits" :key="item.id" class="automation-field">
+              <span>{{ item.name }}每日上限</span>
+              <input v-model.number="draft[item.key]" type="number" min="0" max="1000000000" required>
+              <small v-if="automation.usage?.[`exchange:${item.id}`]">今日已占用 {{ automation.usage[`exchange:${item.id}`] }}</small>
+            </label>
+          </div>
+          <p class="automation-note">
+            填 8 表示八折及以下，10 包含原价。各币种仅按实际货架使用，上限为 0 时禁用。结果不明会占用当日额度。
+          </p>
+        </template>
+      </section>
+
+      <section class="automation-card" aria-label="设施自动升级">
+        <label class="automation-control automation-card-toggle">
+          <input v-model="draft.upgradeEnabled" class="automation-switch" type="checkbox" role="switch">
+          <span>设施自动升级</span>
+        </label>
+        <div v-if="draft.upgradeEnabled" class="automation-config-grid">
+          <label class="automation-field"><span>已建设施</span>
+            <select v-model="draft.upgradeFacilityId" required @change="draft.upgradeTargetLevel = 0">
+              <option value="">选择窝、棚或牧草机</option>
+              <option v-if="draft.upgradeFacilityId && !upgradeFacility" :value="draft.upgradeFacilityId">已保存的设施（当前不可用）</option>
+              <option v-for="facility in upgradeFacilities" :key="facility.id" :value="facility.id" :disabled="chosenUpgrade(facility.id) || (facility.level >= facility.maxLevel && facility.id !== draft.upgradeFacilityId)">
+                {{ facility.name }} Lv.{{ facility.level }} · #{{ facility.id }}
+              </option>
+            </select>
+          </label>
+          <label class="automation-field"><span>目标等级</span>
+            <select v-model.number="draft.upgradeTargetLevel" required>
+              <option value="">选择目标等级</option>
+              <option v-if="!upgradeFacility && draft.upgradeTargetLevel" :value="draft.upgradeTargetLevel">Lv.{{ draft.upgradeTargetLevel }}</option>
+              <option v-for="level in upgradeLevels" :key="level" :value="level">Lv.{{ level }}</option>
+            </select>
+          </label>
+          <template v-for="(row, index) in extraFacilities" :key="index">
+            <label class="automation-field"><span>附加设施 {{ index + 1 }}</span>
+              <select v-model="row.facilityId" required @change="row.targetLevel = 0">
+                <option value="">选择窝、棚或牧草机</option>
+                <option v-if="row.facilityId && !upgradeById(row.facilityId)" :value="row.facilityId">已保存的设施（当前不可用）</option>
+                <option v-for="item in upgradeFacilities" :key="item.id" :value="item.id" :disabled="chosenUpgrade(item.id, index) || (item.level >= item.maxLevel && item.id !== row.facilityId)">
+                  {{ item.name }} Lv.{{ item.level }} · #{{ item.id }}
+                </option>
+              </select>
+            </label>
+            <label class="automation-field"><span>目标等级</span>
+              <select v-model.number="row.targetLevel" required>
+                <option value="">选择目标等级</option>
+                <option v-if="row.targetLevel && !upgradeById(row.facilityId)" :value="row.targetLevel">Lv.{{ row.targetLevel }}</option>
+                <option v-for="level in availableLevels(upgradeById(row.facilityId), row.targetLevel)" :key="level" :value="level">Lv.{{ level }}</option>
+              </select>
+            </label>
+            <BaseButton type="button" variant="secondary" @click="draft.upgradeAdditional.splice(index, 1)">
+              移除附加设施 {{ index + 1 }}
+            </BaseButton>
+          </template>
+          <BaseButton v-if="moreUpgrades && draft.upgradeFacilityId" type="button" variant="secondary" @click="draft.upgradeAdditional.push({ facilityId: '', targetLevel: 0 })">
+            添加升级设施
+          </BaseButton>
+          <label class="automation-field"><span>每日升级金券上限</span>
+            <input v-model.number="draft.upgradeDailyLimit" type="number" min="1" max="1000000000" required>
+          </label>
+          <label class="automation-field"><span>金券保留量</span>
+            <input v-model.number="draft.upgradeReserve" type="number" min="0" max="1000000000" required>
+          </label>
+        </div>
+        <p v-if="draft.upgradeEnabled" class="automation-note">
+          各设施共用升级额度，按实时金券报价轮流逐级升级。优先完成到期升级，达到各自目标即停。升级额度与补栏额度分开计算。
+        </p>
+        <p v-if="upgradePending" class="automation-notice" role="status">
+          有设施升级回执待核对，程序会等待原设施的阶段变化。
+        </p>
+      </section>
 
       <p v-if="policyError" role="alert" class="automation-notice">
         {{ policyError }}
@@ -442,17 +717,12 @@ details[open] > summary .automation-chevron {
   border-radius: 12px;
   background: var(--surface-1, #fff);
 }
-.automation-interval,
 .automation-control {
   display: flex;
   min-height: 44px;
   align-items: center;
   gap: 9px;
 }
-.automation-interval input {
-  width: 66px;
-}
-.automation-unit,
 .automation-note {
   color: var(--automation-muted);
 }
@@ -499,6 +769,19 @@ details[open] > summary .automation-chevron {
   justify-content: space-between;
   font-size: 15px;
   font-weight: 700;
+}
+.automation-card-toggle > span {
+  text-wrap: balance;
+}
+.automation-market-heading {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.automation-market-heading .automation-card-toggle {
+  flex: 2 1 max-content;
+}
+.automation-market-heading > button {
+  flex: 1 0 max-content;
 }
 .automation-card-copy {
   flex: 1;

@@ -113,11 +113,13 @@ test('actual land push retains passive observations and rejects both new and pre
   const c = scope({ friendActivity: { noteSocialItems() { observations++; }, noteMischiefOwners() { observations++; } },
     getUserState: () => ({ gid: 42 }), isAutomationOn: () => true, isIdleQuiet: () => false,
     analyzeLands: () => ({ matureSchedule: [], harvestable: [] }), ownMatureSchedule: new Map(),
+    ownQuietState: { harvestCrops: {}, capacityRetries: {} }, toNum: Number,
     rememberOwnLands() {}, publishOwnMaturitySchedule() {}, getServerTimeMs: () => Date.now(),
     isCheckingFarm: false, lastPushTime: 0, shouldRefresh2x2Plan: false, log() {},
     farmScheduler: { setTimeoutTask(_name, _delay, fn) { queued = fn; } },
     checkFarm: async () => { runs++; },
-  }, [['services/farming-orchestrator.js', 'onLandsChangedPush'], ['services/farming-orchestrator.js', 'onFarmPushTimer']]);
+  }, [['services/farming-orchestrator.js', 'updateOwnMaturitySchedule'],
+    ['services/farming-orchestrator.js', 'onLandsChangedPush'], ['services/farming-orchestrator.js', 'onFarmPushTimer']]);
   clock('2026-10-22T02:03:59+08:00'); c.onLandsChangedPush([]); assert.equal(typeof queued, 'function');
   clock('2026-10-22T02:04:00+08:00'); await queued(); assert.equal(runs, 0);
   queued = null; c.onLandsChangedPush([]); assert.equal(queued, null); assert.equal(observations, 4);
@@ -142,11 +144,11 @@ test('actual unified tick uses the real daily pause, keeps dispatch pending and 
   const c = scope({ armOwnHarvestGuard() {}, unifiedSchedulerRunning: true, loginReady: true, friendSyncPaused: false,
     markIdleQuietUntil: value => { pausedUntil = value; }, pauseAceReports: () => { reportsPaused++; },
     lastPauseAnnounceAt: 0, getIdleProtectionUntil: () => 0, formatIdleRemain: () => 'remaining', log() {},
-    nextFarmRunAt: 0, nextHelpRunAt: 0, nextStealRunAt: 0, markStealDueAt() {}, resumeAceReports() {},
+    nextFarmRunAt: 0, helpRetryAt: 0, nextHelpRunAt: 0, nextStealRunAt: 0, markStealDueAt() {}, resumeAceReports() {},
     getAutomation: () => ({ farm: true, harvest: false, friend_steal: false }), ownHarvestDueAt: () => 0,
-    nextScheduledStealAt: () => 0, stealIsImminent: () => false, STEAL_IDLE_MS: 30000,
+    nextScheduledStealAt: () => 0, stealIsImminent: () => false, STEAL_REDISCOVERY_MAX_MS: 480000,
     runFarmTick: async () => { farm++; }, runHelpTick: async () => { help++; },
-  }, [['core/worker.js', 'pauseRemainMsNow'], ['core/worker.js', 'runUnifiedTick']]);
+  }, [['core/worker.js', 'pauseRemainMsNow'], ['core/worker.js', 'helpExperienceCapped'], ['core/worker.js', 'farmCheckTimes'], ['core/worker.js', 'nextHelpDispatchAt'], ['core/worker.js', 'runUnifiedTick']]);
   clock('2026-10-22T02:15:00+08:00'); await c.runUnifiedTick();
   assert.equal(farm, 0); assert.equal(help, 0); assert.equal(reportsPaused, 1);
   assert.equal(pausedUntil, Date.parse('2026-10-22T06:30:00+08:00'));
@@ -266,6 +268,7 @@ test('fertilizer threshold read crossing the boundary cancels automatic purchase
     getBagItems: () => [], getContainerHoursFromBagItems: () => ({ organic: 0, normal: 0 }) };
   const c = scope({ require: name => {
     if (name === '../models/store') return store;
+    if (name === './commerce-ledger') return { ownership: () => ({ valid: () => true }) };
     assert.equal(name, './warehouse'); return warehouse;
   }, log() {}, sleep: async () => {}, autoBuyFertilizer: async () => { buys++; return 1; },
   }, [['services/mall.js', 'isAutomaticMallPaused'], ['services/mall.js', 'checkAndBuyFertilizerBoth']]);
@@ -278,11 +281,12 @@ test('fertilizer threshold read crossing the boundary cancels automatic purchase
 
 function mallScope(options = {}) {
   let buys = 0;
-  const c = scope({ require: name => { assert.equal(name, '../models/store'); return store; },
-    log() {}, toNum: Number, getUserState: () => ({ ticket: 100 }),
-    getMallGoodsList: async () => { if (options.crossCatalogue) clock('2026-10-22T02:04:00+08:00'); return [{ goods_id: 1, price: [] }]; },
-    findFertilizerMallGoods: goods => goods[0], parseMallPriceValue: () => 0, BUY_PER_ROUND: 1, MAX_ROUNDS: 3,
-    purchaseMallGoods: async () => { buys++; }, sleep: async () => { if (options.crossBatch) clock('2026-10-22T02:04:00+08:00'); },
+  const ledger = { exclusive: task => task(), ownership: () => ({ valid: () => true }), walletBalance: () => ({ known: true, amount: '100' }) };
+  const c = scope({ require: name => { if (name === './commerce-ledger') return ledger; assert.equal(name, '../models/store'); return store; },
+    log() {}, quoteCrypto: crypto, fertilizerAllowed: () => true,
+    getMallGoodsList: async () => { if (options.crossCatalogue) clock('2026-10-22T02:04:00+08:00'); return [{ price: { amountDec: '1' }, limit: { present: false } }]; },
+    fertilizerEntry: goods => goods[0], BUY_PER_ROUND: 1, MAX_ROUNDS: 3,
+    placeMallOrder: async () => { buys++; }, sleep: async () => { if (options.crossBatch) clock('2026-10-22T02:04:00+08:00'); },
     lastBuyAt: 0, BUY_COOLDOWN_MS: 60000, buyDoneDateKey: '', buyLastSuccessAt: 0, getDateKey: () => 'synthetic-day',
   }, [['services/mall.js', 'isAutomaticMallPaused'], ['services/mall.js', 'autoBuyFertilizer'], ['services/mall.js', 'autoBuyFertilizerViaMall']]);
   return { c, buys: () => buys };

@@ -41,7 +41,9 @@ function assertWriteInsidePrivateDir(target) {
 // 候选源码指纹：全部用例结束后内容与权限不得被夹具改变
 const CANDIDATE_SOURCES = [
   path.join(repoRoot, 'core', 'src', 'services', 'milk-tea-activity.js'),
-  path.join(repoRoot, 'core', 'src', 'proto', 'milk-tea.proto'),
+  path.join(__dirname, 'fixtures', 'milk-tea.proto'),
+  path.join(__dirname, 'fixtures', 'milk-tea-service.js'),
+  path.join(__dirname, 'fixtures', 'MilkTeaActivity.json'),
   path.join(repoRoot, 'core', 'src', 'gameConfig', 'MilkTeaActivity.json'),
   path.join(repoRoot, 'core', 'src', 'gameConfig', 'EventItems.json'),
   path.join(repoRoot, 'core', 'src', 'gameConfig', 'EventPlants.json'),
@@ -56,8 +58,8 @@ function fingerprintOf(file) {
 }
 const fingerprintsBefore = new Map(CANDIDATE_SOURCES.map(file => [file, fingerprintOf(file)]));
 
-const { loadProto, types } = require('../src/utils/proto');
-const CONFIG = require('../src/gameConfig/MilkTeaActivity.json');
+const { loadProto, types } = require('./fixtures/milk-tea-proto');
+const CONFIG = require('./fixtures/MilkTeaActivity.json');
 const EVENT_ITEMS = require('../src/gameConfig/EventItems.json');
 const EVENT_PLANTS = require('../src/gameConfig/EventPlants.json');
 
@@ -76,9 +78,9 @@ const ANCHOR_NOW_MS = ANCHOR_NOW_SEC * 1000;
 
 /** 每个用例取全新服务实例：模块级租约/结束证据随 require 缓存重置。 */
 function freshService() {
-  const servicePath = require.resolve('../src/services/milk-tea-activity');
+  const servicePath = require.resolve('./fixtures/milk-tea-service');
   delete require.cache[servicePath];
-  return require('../src/services/milk-tea-activity');
+  return require('./fixtures/milk-tea-service');
 }
 
 // ===== 官方编码器重构固定向量（公开参考项目 milk-tea-protocol-vectors.json，
@@ -471,7 +473,7 @@ test('真实配置与背包入口：奶茶券为道具、甜莓为果实、所�
   const warehousePath = require.resolve('../src/services/warehouse');
   const saved = [networkPath,warehousePath].map(file=>[file,require.cache[file]]);
   const items = [1041,1042,40525,...CONFIG.activitySeedItemIds].map((id,index)=>({id,count:3,uid:100+index}));
-  require.cache[networkPath] = {id:networkPath,filename:networkPath,loaded:true,exports:{sendMsgAsync:async()=>({body:types.BagReply.encode(types.BagReply.create({item_bag:{items}})).finish()})}};
+  require.cache[networkPath] = {id:networkPath,filename:networkPath,loaded:true,exports:{getUserState:()=>({}),getWs:()=>1,isConnected:()=>true,sendMsgAsync:async()=>({body:types.BagReply.encode(types.BagReply.create({item_bag:{items}})).finish()})}};
   delete require.cache[warehousePath];
   try {
     const warehouse=require('../src/services/warehouse');const config=require('../src/config/gameConfig');
@@ -490,7 +492,7 @@ test('真实配置与背包入口：奶茶券为道具、甜莓为果实、所�
 });
 
 test('共享真实GetGroup入口：四类详情可用，私有原始回调保留、公开快照无原始字节', async () => {
-  await loadProto();const networkPath=require.resolve('../src/utils/network'),activityPath=require.resolve('../src/services/activity');
+  await loadProto();const networkPath=require.resolve('../src/utils/network'); const activityPath=require.resolve('../src/services/activity');
   const fixturePath=require.resolve('./fixtures/retired-milk-tea-activity');
   const previous=[networkPath,activityPath,fixturePath].map(p=>[p,require.cache[p]]);let requests=0;
   const raw=types.MilkTeaGetGroupReply.encode(types.MilkTeaGetGroupReply.create({group:{head:{activity_id:ROOT,begin_time:1,end_time:4102444800},children:[

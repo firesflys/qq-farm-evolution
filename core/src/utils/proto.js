@@ -53,6 +53,8 @@ async function performLoad() {
     await newRoot.load([
         getResourcePath('proto', 'game.proto'),
         getResourcePath('proto', 'userpb.proto'),
+        getResourcePath('proto', 'player-login.proto'),
+        getResourcePath('proto', 'globalscenepb.proto'),
         getResourcePath('proto', 'plantpb.proto'),
         getResourcePath('proto', 'corepb.proto'),
         getResourcePath('proto', 'shoppb.proto'),
@@ -70,10 +72,8 @@ async function performLoad() {
         getResourcePath('proto', 'interactpb.proto'),
         getResourcePath('proto', 'dogpb.proto'),
         getResourcePath('proto', 'activitypb.proto'),
-        getResourcePath('proto', 'sweet-potato-trade.proto'),
         getResourcePath('proto', 'pet-diary.proto'),
         getResourcePath('proto', 'mysteryshoppb.proto'),
-        getResourcePath('proto', 'milk-tea.proto'),
         getResourcePath('proto', 'solar-calendar.proto'),
         getResourcePath('proto', 'acepb.proto'),
         getResourcePath('proto', 'careerpb.proto'),
@@ -87,6 +87,10 @@ async function performLoad() {
     // 用户
     resolved.LoginRequest = newRoot.lookupType('gamepb.userpb.LoginRequest');
     resolved.LoginReply = newRoot.lookupType('gamepb.userpb.LoginReply');
+    resolved.PlayerLoginRequest = newRoot.lookupType('gamepb.userpb.PlayerLoginRequest');
+    resolved.PlayerLoginReply = newRoot.lookupType('gamepb.userpb.PlayerLoginReply');
+    resolved.PlayerSceneLoginRequest = newRoot.lookupType('gamepb.globalscenepb.PlayerSceneLoginRequest');
+    resolved.PlayerSceneLoginReply = newRoot.lookupType('gamepb.globalscenepb.PlayerSceneLoginReply');
     resolved.HeartbeatRequest = newRoot.lookupType('gamepb.userpb.HeartbeatRequest');
     resolved.HeartbeatReply = newRoot.lookupType('gamepb.userpb.HeartbeatReply');
     resolved.BatchBasicInfoRequest = newRoot.lookupType('gamepb.userpb.BatchBasicInfoRequest');
@@ -216,14 +220,6 @@ async function performLoad() {
     resolved.ActivityListReply = newRoot.lookupType('gamepb.activitypb.ListReply');
     resolved.ActivityStarRecordInfo = newRoot.lookupType('gamepb.activitypb.StarRecordInfo');
     resolved.ActivityStarRecordClaimResult = newRoot.lookupType('gamepb.activitypb.StarRecordClaimResult');
-    // 奶茶热销中（S4，2026110100 族）：读路径详情体与手动操作请求/回复（独立命名空间，
-    // 选择子 158-173 / 商城 101 / 快乐值 154、157 / 基金领取空参 cmd76）
-    for (const name of [
-        'MilkTeaGetGroupReply', 'MilkTeaOperateRequest', 'MilkTeaOperateReply',
-    ]) {
-        resolved[name] = newRoot.lookupType(`gamepb.milkteapb.${name}`);
-    }
-
     // 好友
     resolved.GetAllFriendsRequest = newRoot.lookupType('gamepb.friendpb.GetAllRequest');
     resolved.GetAllFriendsReply = newRoot.lookupType('gamepb.friendpb.GetAllReply');
@@ -263,6 +259,8 @@ async function performLoad() {
     resolved.ClaimDailyRewardReply = newRoot.lookupType('gamepb.taskpb.ClaimDailyRewardReply');
 
     // 邮箱
+    resolved.ReadEmailRequest = newRoot.lookupType('gamepb.emailpb.ReadEmailRequest');
+    resolved.ReadEmailReply = newRoot.lookupType('gamepb.emailpb.ReadEmailReply');
     resolved.GetEmailListRequest = newRoot.lookupType('gamepb.emailpb.GetEmailListRequest');
     resolved.GetEmailListReply = newRoot.lookupType('gamepb.emailpb.GetEmailListReply');
     resolved.ClaimEmailRequest = newRoot.lookupType('gamepb.emailpb.ClaimEmailRequest');

@@ -39,8 +39,7 @@ function wrapRescanRecoveryReason(reason) {
  * 继续上报 connected=true。必须同时满足才收口：
  *  - 新农场 Code 已落盘（account.code 非空）；
  *  - 当前连接来自检查点写入之后才启动的 Worker（startedAt 严格晚于
- *    checkpoint.savedAt——自动恢复排程至少 1 分钟后才触发，新 Worker 必然
- *    更晚，严格 > 不影响正常收口），且该 Worker 不在停止中；
+ *    checkpoint.savedAt，避免沿用旧连接的状态），且该 Worker 不在停止中；
  *  - 传给 noteScanCodeResolved 的是捕获时的代次/属主/wxid + 临界区守卫
  *    （守卫复验提交瞬间仍是同一条 Worker）：注册表排队期间出现更新扫码
  *    时由代次/绑定在临界区内拒收，绝不用执行时的最新检查点替换旧期望。
@@ -172,12 +171,20 @@ function createRuntimeEngine(options = {}) {
             getSharedWxLoginReminder().noteCredentialInvalid(accountId)
     });
 
+    const replayedOffline = new Set();
+    // Stop and rescan may run while startup is awaiting an unrelated account.
+    // Neither operation should have to disable auto-login on the next boot.
+    let startingAccounts = new Set();
+    function cancelStartup(id) {
+        startingAccounts.delete(String(id));
+    }
+
     // 创建 Worker 管理器
     const {
         startWorker,
         stopWorker,
         restartWorker,
-        callWorkerApi, tryAdoptAccountSession, detachAll: detachWorkers
+        callWorkerApi, tryAdoptAccountSession, detachAll: detachWorkers, canCleanStoppedAccount
     } = createWorkerManager({
         fork,
         WorkerThread: Worker,
@@ -200,13 +207,21 @@ function createRuntimeEngine(options = {}) {
         deleteAccount: store.deleteAccount,
         scheduleAutoRelogin: autoCodeRefresh.scheduleRelogin,
         scheduleKickoutRelogin: autoCodeRefresh.scheduleKickoutRelogin,
-        scheduleAccountRefresh: autoCodeRefresh.scheduleAccount,
-        stopAccountRefresh: autoCodeRefresh.stopAccount,
+        scheduleAccountRefresh: autoCodeRefresh.workerStarted,
+        scheduleInvalidCodeRecovery: autoCodeRefresh.scheduleInvalidCodeRecovery,
+        onRecoveryWorkerConnected: autoCodeRefresh.workerConnected,
+        onRecoveryWorkerFailed: autoCodeRefresh.workerFailed,
+        onRecoverySessionReplaced: autoCodeRefresh.sessionReplaced,
+        onReplayedOffline: id => replayedOffline.add(String(id)),
+        stopAccountRefresh(id) {
+            cancelStartup(id);
+            autoCodeRefresh.stopAccount(id);
+        },
         refreshAccountCode: autoCodeRefresh.refreshAccountCode,
-        updateSystemClientVersion: (clientVersion) => {
+        updateSystemClientVersion: (clientVersion, platform) => {
             const value = String(clientVersion || '').trim();
             const current = store.getSystemConfig() || store.DEFAULT_SYSTEM_CONFIG || {};
-            if (!value || current.clientVersion === value) return false;
+            if (!value || current.clientVersion === value || (platform && platform !== (current.platform || 'qq'))) return false;
             const saved = store.setSystemConfig({ ...current, clientVersion: value });
             if (saved) updateRuntimeConfig(saved);
             return !!saved;
@@ -253,7 +268,7 @@ function createRuntimeEngine(options = {}) {
 
     const wxRestart = createWxRestartCoordinator({
         getAccounts: store.getAccounts, isAutoLogin: store.isAccountAutoLogin,
-        workers, autoCodeRefresh,
+        workers, autoCodeRefresh, runtimeMode,
         preparePersistentSessions: runtimeMode === 'persistent' ? request => require('./session-update').collectSessionProofs(
             require('../config/runtime-paths').getDataDir(), { barrier: { nonce: request.nonce,
                 blockedPid: request.oldPid, blockedStarttime: request.oldStartTicks }, guard: request.guard }) : undefined,
@@ -266,7 +281,10 @@ function createRuntimeEngine(options = {}) {
     // 创建数据提供器
     const dataProviderDeps = {
         tryAdoptAccountSession,
-        invalidateWxCredentialTasks: autoCodeRefresh.invalidateCredentialTasks,
+        invalidateWxCredentialTasks(id) {
+            cancelStartup(id);
+            autoCodeRefresh.invalidateCredentialTasks(id);
+        },
         prepareWxRestart: wxRestart.prepareWxRestart,
         validateWxRestart: wxRestart.validateWxRestart,
         cancelWxRestart: wxRestart.cancelWxRestart,
@@ -287,6 +305,12 @@ function createRuntimeEngine(options = {}) {
         stopWorker,
         restartWorker,
         scheduleAutoCodeRefresh: autoCodeRefresh.scheduleAccount,
+        updateRecoverySettings: autoCodeRefresh.updateAccountSettings,
+        getAccountRecovery: autoCodeRefresh.getRecovery,
+        cancelAccountRecovery: autoCodeRefresh.cancelRecovery,
+        hasCodeRefresh: autoCodeRefresh.hasCodeRefresh,
+        canCleanStoppedAccount: account => !startingAccounts.has(String(account.id))
+            && canCleanStoppedAccount?.(account) === true,
         stopAutoCodeRefresh: autoCodeRefresh.stopAccount,
         refreshAccountCode: autoCodeRefresh.refreshAccountCode,
         // 自助扫码恢复排程：沿既有 scheduleRelogin 预算/节奏（只接线）。
@@ -340,8 +364,6 @@ function createRuntimeEngine(options = {}) {
     // ── 启动期「人工扫码已确认但登录未收口」的恢复判定（fresh Code before Worker）──
     // startup 原生换码临时失败后：回退判定一律读规范最新账号态 + 持久扫码
     // 检查点，绝不拿 await 前快照里的旧一次性 Code/空 Code 拉 Worker。
-    const startupRecoveryIds = new Set();
-    const expiredHandoffIds = new Set();
 
     function resolveStartupWxRecovery(accountId) {
         const latest = (store.getAccounts().accounts || [])
@@ -359,16 +381,23 @@ function createRuntimeEngine(options = {}) {
         return { recover: latest };
     }
 
-    /** 挂启动恢复排程并记录：engine.start 的 rescheduleAll 之后需重挂（见 start）。 */
     function armStartupWxRecovery(accountId) {
-        const id = String(accountId);
-        if (!autoCodeRefresh.scheduleRelogin(id, wrapRescanRecoveryReason('startup'))) return false;
-        startupRecoveryIds.add(id);
-        return true;
+        return autoCodeRefresh.scheduleRelogin(accountId, wrapRescanRecoveryReason('startup'));
     }
 
     /** 启动所有账号 */
     async function startAllAccounts() {
+        replayedOffline.clear();
+        const boot = new Set((store.getAccounts().accounts || []).filter(store.isAccountAutoLogin).map(account => String(account.id)));
+        startingAccounts = boot;
+        try {
+            await runStartup(id => startingAccounts === boot && boot.has(String(id)));
+        } finally {
+            boot.clear();
+        }
+    }
+
+    async function runStartup(isStarting) {
         const handoffFile = processRef.env.FARM_WX_RESTART_HANDOFF_FILE;
         let actualCommit = '';
         if (handoffFile) {
@@ -388,11 +417,15 @@ function createRuntimeEngine(options = {}) {
         delete processRef.env.FARM_WX_RESTART_TARGET_COMMIT;
         delete processRef.env.FARM_WX_RESTART_NONCE;
         const preparedIds = new Set(preparedCodes.keys());
+        if (preparedIds.size) require('../services/wx-restart-ready').observeRestartReadiness(
+            handoffFile, [...preparedIds], workers);
         const preservedIds = new Set();
         for (const account of store.getAccounts().accounts || []) {
-            if (!store.isAccountAutoLogin(account)) continue;
-            const adoption = await tryAdoptAccountSession(account);
-            if (adoption.state === 'adopted' || adoption.state === 'unknown' || adoption.state === 'disabled') {
+            if (!store.isAccountAutoLogin(account) || !isStarting(account.id)) continue;
+            const adoption = await tryAdoptAccountSession(account, { isCurrent: () => isStarting(account.id) });
+            if (!isStarting(account.id)) continue;
+            if (replayedOffline.has(String(account.id)) || autoCodeRefresh.getRecovery(account.id)
+                || ['adopted', 'unknown', 'disabled'].includes(adoption.state)) {
                 preservedIds.add(String(account.id)); preparedCodes.delete(String(account.id));
                 if (adoption.state === 'adopted' && account.credentialGeneration
                     && adoption.facts?.game?.loginCredentialGeneration !== account.credentialGeneration)
@@ -404,11 +437,10 @@ function createRuntimeEngine(options = {}) {
         for (const [id, prepared] of preparedCodes) {
             try { await withAccountCredentialLock('', id, () => {
                 const latest = (store.getAccounts().accounts || []).find(a => String(a.id) === id);
-                if (!latest || !store.isAccountAutoLogin(latest) || autoCodeRefresh.isCredentialBlocked(id)
+                if (!isStarting(id) || !latest || !store.isAccountAutoLogin(latest) || autoCodeRefresh.isCredentialBlocked(id)
                     || accountStamp(latest, store.isAccountAutoLogin) !== prepared.accountStamp)
                     return false;
                 if (prepared.expiresAt <= Date.now()) {
-                    expiredHandoffIds.add(id);
                     return armStartupWxRecovery(id);
                 }
                 store.addOrUpdateAccount({ id, code: prepared.code });
@@ -422,9 +454,9 @@ function createRuntimeEngine(options = {}) {
         if (accounts.length > 0) {
             log('系统', `发现 ${  accounts.length  } 个账号，正在启动...`);
             for (const acc of accounts) {
-                if (preparedIds.has(String(acc.id)) || preservedIds.has(String(acc.id))) continue;
+                if (!isStarting(acc.id) || preparedIds.has(String(acc.id)) || preservedIds.has(String(acc.id))) continue;
                 // 为移植前已扫码保存凭证的微信账号执行一次默认策略迁移。
-                if (acc.platform === 'wx' && acc.loginBuffer && acc.wxDefaultsApplied !== true) {
+                if (store.isAccountAutoLogin(acc) && acc.platform === 'wx' && acc.loginBuffer && acc.wxDefaultsApplied !== true) {
                     const currentRefresh = store.getAutoCodeRefresh(acc.id);
                     store.setAutoCodeRefresh(acc.id, {
                         enabled: true,
@@ -443,12 +475,19 @@ function createRuntimeEngine(options = {}) {
                     continue;
                 }
                 if (acc.platform === 'wx' && acc.loginBuffer) {
-                    const refreshed = await autoCodeRefresh.refreshAccountCode(acc.id, 'startup');
+                    const isCurrent = () => isStarting(acc.id) && !replayedOffline.has(String(acc.id)) && !autoCodeRefresh.getRecovery(acc.id);
+                    const refreshed = await autoCodeRefresh.refreshAccountCode(acc.id, 'startup', { isCurrent });
+                    // An indeterminate host check is not evidence of a failed
+                    // credential exchange and cannot authorize an old Code.
+                    if (refreshed?.recoveryPending) continue;
                     // 明确的 OAuth 授权失效不能拿旧 Code 启动 Worker；否则
                     // Worker 会立即收到 400，再次进入普通重登排程。
                     const credentialBlocked = typeof autoCodeRefresh.isCredentialBlocked === 'function'
                         && autoCodeRefresh.isCredentialBlocked(acc.id);
-                    if (!refreshed && !credentialBlocked) {
+                    const current = store.getAccounts().accounts.find(row => String(row.id) === String(acc.id));
+                    if (!refreshed && !credentialBlocked && isCurrent() && current
+                        && current.credentialGeneration === acc.credentialGeneration
+                        && current.sessionGeneration === acc.sessionGeneration) {
                         const decision = resolveStartupWxRecovery(acc.id);
                         if (decision && decision.fallback) {
                             await startWorker(decision.fallback);
@@ -491,16 +530,6 @@ function createRuntimeEngine(options = {}) {
             await startAllAccounts();
         }
         autoCodeRefresh.rescheduleAll();
-        // rescheduleAll 的 clearAll 会顺手清掉启动期刚挂的 relogin 恢复任务：
-        // 对记录在册的账号按当前真实状态（暂停/删除/检查点/Code/阻断）复核后
-        // 重挂。重挂只重建被清掉的同一任务，不额外消耗每日/连续失败预算
-        // （attempts 仅在真正换码时递增），也不把已能受控回退的账号再排程。
-        for (const id of Array.from(startupRecoveryIds)) {
-            startupRecoveryIds.delete(id);
-            const decision = resolveStartupWxRecovery(id);
-            if (decision && (!decision.fallback || expiredHandoffIds.has(id))) armStartupWxRecovery(id);
-        }
-
         // 扫码维护参考计划的本地巡检：只读注册表与账号状态，零网络探测。
         try {
             getSharedWxLoginReminder().startMaintenanceSweep();
@@ -518,7 +547,9 @@ function createRuntimeEngine(options = {}) {
 
     /** 停止所有账号 */
     function stopAllAccounts() {
+        startingAccounts.clear();
         try { getSharedWxLoginReminder().stopMaintenanceSweep(); } catch { /* 未启动即可 */ }
+        for (const account of store.getAccounts().accounts || []) autoCodeRefresh.stopAccount(account.id);
         for (const id of Object.keys(workers)) {
             stopWorker(id);
         }

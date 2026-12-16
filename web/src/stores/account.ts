@@ -17,6 +17,13 @@ export interface Account {
   username?: string
   platform?: string
   running?: boolean
+  connected?: boolean
+  needsWxRescan?: boolean
+  recovery?: {
+    state: 'waiting' | 'retrying'
+    nextAt: number | null
+    kind: 'disconnect' | 'kickout'
+  }
   /** false = 不自动登录，重启 bot 也不会拉起 */
   autoLogin?: boolean
 }
@@ -81,11 +88,16 @@ export const useAccountStore = defineStore('account', () => {
     accounts.value.find(a => String(a.id) === currentAccountId.value),
   )
 
+  let accountsRead = 0
+
   async function fetchAccounts() {
+    const read = ++accountsRead
     loading.value = true
     try {
       // api interceptor adds x-admin-token
       const res = await api.get('/api/accounts')
+      if (read !== accountsRead)
+        return
       if (res.data.ok && res.data.data && res.data.data.accounts) {
         applyAccounts(Array.isArray(res.data.data.accounts) ? res.data.data.accounts : [])
       }
@@ -94,11 +106,13 @@ export const useAccountStore = defineStore('account', () => {
       }
     }
     catch (e) {
-      console.error('获取账号失败', e)
+      if (read === accountsRead)
+        console.error('获取账号失败', e)
       // Keep the last usable account selection to avoid blanking the app on transient failures.
     }
     finally {
-      loading.value = false
+      if (read === accountsRead)
+        loading.value = false
     }
   }
 
@@ -116,8 +130,10 @@ export const useAccountStore = defineStore('account', () => {
   }
 
   // 先恢复现有游戏连接；确认离线后才刷新凭据，需要扫码时返回明确标记。
-  async function reloginAccount(id: string) {
-    const res = await api.post(`/api/accounts/${id}/relogin`, {}, { timeout: 660000 })
+  async function reloginAccount(id: string, options?: { resumeLogin?: boolean }) {
+    const res = await api.post(`/api/accounts/${id}/relogin`,
+      options?.resumeLogin === true ? { resumeLogin: true } : {},
+      { timeout: 660000, errorFeedback: 'consumer' })
     return res.data as { ok: boolean, mode?: string, connected?: boolean, recoveryPending?: boolean, needScan?: boolean, error?: string }
   }
 
@@ -143,6 +159,19 @@ export const useAccountStore = defineStore('account', () => {
       currentAccountId.value = ''
     }
     await fetchAccounts()
+  }
+
+  async function deleteStoppedAccount(id: string) {
+    const { data } = await api.delete(`/api/accounts/${encodeURIComponent(id)}`, {
+      params: { ifStopped: '1' },
+      errorFeedback: 'consumer',
+      validateStatus: status => status === 200 || status === 409,
+    })
+    if (data?.ok === true)
+      return 'deleted'
+    if (data?.skipped === true)
+      return 'skipped'
+    throw new Error(data?.error || '清理账号失败')
   }
 
   async function fetchLogs() {
@@ -194,6 +223,7 @@ export const useAccountStore = defineStore('account', () => {
     holdAccountOffline,
     refreshWxCodes,
     deleteAccount,
+    deleteStoppedAccount,
     fetchLogs,
     addAccount,
     updateAccount,

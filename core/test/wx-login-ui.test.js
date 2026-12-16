@@ -22,19 +22,26 @@ function deferred() { let resolve; let reject; const promise = new Promise((res,
 const response = (body, ok = true) => ({ ok, status: ok ? 200 : 500, json: async () => body });
 const qr = id => response({ code: 0, data: { uuid: id, qrBase64: 'fixture-image' } });
 const storage = { getItem: () => '' };
-function storeHarness() {
+const panelSession = name => `test-user-${name}`;
+function storeHarness(configLoader = () => Promise.resolve(response({ ok: true, config: {} }))) {
+    const user = vue.reactive({ username: 'fixture', role: 'user', token: panelSession('a') });
+    const configs = [];
     const calls = []; const timers = [];
     const useStore = evaluate(fs.readFileSync(path.join(root, 'web/src/stores/wx-login.ts'), 'utf8'), {
-        vue, pinia, './user': { useUserStore: () => ({ username: 'fixture' }) },
+        vue, pinia, './user': { useUserStore: () => user },
     }, {
         localStorage: storage,
         fetch: (url, init) => {
-            if (url.endsWith('wxlogin-config')) return Promise.resolve(response({ ok: true, config: {} }));
-            const pending = deferred(); calls.push({ body: JSON.parse(init.body), signal: init.signal, ...pending }); return pending.promise;
+            if (url.endsWith('wxlogin-config')) {
+                configs.push({ token: init.headers['x-admin-token'], signal: init.signal });
+                return configLoader(init);
+            }
+            assert.equal(url, '/api/proxy');
+            const pending = deferred(); calls.push({ body: JSON.parse(init.body), token: init.headers['x-admin-token'], signal: init.signal, ...pending }); return pending.promise;
         },
         setTimeout: (fn, ms) => { const timer = { fn, ms }; timers.push(timer); return timer; }, clearTimeout: () => {},
     }).useWxLoginStore;
-    return { store: useStore(pinia.createPinia()), calls, timers };
+    return { store: useStore(pinia.createPinia()), calls, timers, user, configs };
 }
 async function ready(h, id = 'session-a') { const pending = h.store.getQRCode(); h.calls.at(-1).resolve(qr(id)); assert.equal(await pending, true); }
 
@@ -43,6 +50,7 @@ test('native rejection and HTTP failure cannot be mistaken for waiting legacy QR
     for (const [body, ok] of [[{ Success: false, code: -1, Message: 'fixture authorization rejected' }, true], [{ code: -1, msg: 'fixture service failed' }, false]]) {
         const pending = h.store.checkLogin(); h.calls.at(-1).resolve(response(body, ok)); await pending;
         assert.equal(h.store.status, 'error'); assert.match(h.store.errorMessage, /fixture/);
+        assert.equal(h.store.statusMessage, '');
     }
     for (const code of [-1, -2]) {
         const pending = h.store.checkLogin(); h.calls.at(-1).resolve(response({ code })); await pending;
@@ -77,8 +85,78 @@ test('check and code timeouts abort transport and surface bounded failure; reset
         request.signal.addEventListener('abort', () => request.reject(request.signal.reason));
         timer.fn(); await pending;
         assert.equal(h.store.status, 'error'); assert.match(h.store.errorMessage, /超时/); assert.equal(h.store.isLoading, false);
+        if (kind === 'check') assert.equal(h.store.statusMessage, '');
     }
     h.store.resetState(); assert.equal(h.store.status, 'idle'); assert.equal(h.store.isLoading, false);
+});
+
+function dialogHarness() {
+    const events = [];
+    const accounts = vue.reactive({ currentAccountId: 'a', fetchAccounts() { events.push('refresh'); } });
+    const { default: Launcher, useAccountDialogHost } = evaluate(
+        fs.readFileSync(path.join(root, 'web/src/components/AccountDialog.ts'), 'utf8'), {
+            vue,
+            '@/stores/account': { useAccountStore: () => accounts },
+            '@/stores/toast': { useToastStore: () => ({ info: () => events.push('busy') }) },
+        });
+    const route = vue.ref('home');
+    const show = vue.ref(true);
+    const renderer = vue.createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode: () => ({}), nextSibling: () => null });
+    let host;
+    const app = renderer.createApp({
+        setup() {
+            host = useAccountDialogHost();
+            return () => {
+                const page = route.value;
+                return page && vue.h(Launcher, {
+                    key: page, show: show.value, initialTab: 'wx', editData: { id: page === 'home' ? 'a' : 'b' },
+                    onClose: () => events.push('close-' + page), onSaved: id => events.push('saved-' + id),
+                });
+            };
+        },
+    });
+    app.mount({});
+    return { app, host, accounts, route, show, events };
+}
+
+test('confirmed exchange stays on its original account across routes and rejects a second dialog', async () => {
+    const { app, host, events, route } = dialogHarness();
+    try {
+        host.setPending(true);
+        route.value = 'settings';
+        await vue.nextTick();
+        assert.equal(host.dialog.value.editData.id, 'a');
+        assert.equal(host.dialog.value.initialTab, 'wx');
+        assert.deepEqual(events, ['close-home', 'close-settings', 'busy']);
+        host.dialog.value.saved('a');
+        host.close();
+        assert.equal(host.dialog.value, null);
+        assert.deepEqual(events, ['close-home', 'close-settings', 'busy', 'refresh']);
+    } finally { app.unmount(); }
+});
+
+test('route changes discard unconfirmed scans, explicit close and account switch invalidate pending scans', async () => {
+    const { app, host, events, route, accounts, show } = dialogHarness();
+    try {
+        route.value = 'settings';
+        await vue.nextTick();
+        assert.equal(host.dialog.value.editData.id, 'b');
+        host.dialog.value.saved('b');
+        assert.deepEqual(events, ['saved-b']);
+        host.setPending(true);
+        show.value = false;
+        await vue.nextTick();
+        assert.equal(host.dialog.value, null);
+        show.value = true;
+        await vue.nextTick();
+        host.setPending(true);
+        route.value = 'home';
+        await vue.nextTick();
+        assert.equal(host.dialog.value.editData.id, 'b');
+        accounts.currentAccountId = 'b';
+        assert.equal(host.dialog.value, null);
+        assert.ok(!events.includes('refresh'));
+    } finally { app.unmount(); }
 });
 
 function modalHarness(show = true, editData = { id: 'account-a', name: 'fixture' }) {
@@ -86,15 +164,15 @@ function modalHarness(show = true, editData = { id: 'account-a', name: 'fixture'
     let saveResponder = async () => ({ data: { ok: true, startup: { state: 'submitted', queued: true } } });
     let qrCount = 0; let codeCalls = 0; let codeResponder = () => pendingCode.promise;
     const wx = vue.reactive({ isLoading: false, status: 'idle', uuid: show ? '' : 'other-session', qrCode: '', qrCreatedAt: 0, config: { autoAddAccount: true },
-        resetState() { this.isLoading = false; this.uuid = ''; this.status = 'idle'; },
-        async getQRCode() { this.uuid = `session-${++qrCount}`; this.status = 'qr_ready'; this.qrCreatedAt = Date.now(); return true; },
+        resetState() { this.isLoading = false; this.uuid = ''; this.wxid = ''; this.qrCode = ''; this.status = 'idle'; },
+        async getQRCode() { this.uuid = `session-${++qrCount}`; this.qrCode = 'fixture-image'; this.status = 'qr_ready'; this.qrCreatedAt = Date.now(); return true; },
         async checkLogin() { this.wxid = 'fixture-user'; return { success: true, wxid: 'fixture-user', nickname: 'fixture' }; },
         retryable: false,
         canRetryFarmCode() { return this.retryable && this.status === 'error'; },
         async getFarmCode() { codeCalls++; const result = await codeResponder(); this.retryable = result.definitive !== true; this.status = result.success ? 'success' : 'error'; return result; },
     });
     const filename = path.join(root, 'web/src/components/AccountModal.vue');
-    const { descriptor } = compiler.parse(fs.readFileSync(filename, 'utf8').replace('</script>', '\ndefineExpose({ activeTab, wxChecking, loading, errorMessage, close, retryWxCode })\n</script>'), { filename });
+    const { descriptor } = compiler.parse(fs.readFileSync(filename, 'utf8').replace('</script>', '\ndefineExpose({ activeTab, wxChecking, loading, errorMessage, close, retryWxCode, loadWxQRCode, wxQrImageSrc, get finishing() { return wxFinishing.value } })\n</script>'), { filename });
     const source = compiler.compileScript(descriptor, { id: 'wx-modal-test' }).content;
     const stub = { __esModule: true, default: {} };
     const Modal = evaluate(source, {
@@ -280,9 +358,9 @@ function dashboardHarness() {
         },
     });
     const useStatusStore = pinia.defineStore('status', {
-        state: () => ({ status: null, logs: [], accountLogs: [], realtimeConnected: true, currentStatusReady: true }),
+        state: () => ({ status: null, logs: [], accountLogs: [], realtimeConnected: true, realtimeLogsEnabled: true, currentStatusReady: true }),
         actions: {
-            setRealtimeLogsEnabled() {}, connectRealtime() {},
+            setRealtimeLogsEnabled(value) { this.realtimeLogsEnabled = value; }, connectRealtime() {},
             fetchStatus: async () => {}, fetchLogs: async () => {}, fetchAccountLogs: async () => {},
             clearAccountScopedData() { h.clearCalls.push(true); },
         },
@@ -294,7 +372,7 @@ function dashboardHarness() {
     });
     const filename = path.join(root, 'web/src/views/Dashboard.vue');
     const source = fs.readFileSync(filename, 'utf8')
-        .replace('</script>', '\ndefineExpose({ reloginFromHome, rescanFromHome, onAccountSaved, showReloginModal, dailyEvents, dailyEventCategory, visibleDailyEvents, events })\n</script>');
+        .replace('</script>', '\ndefineExpose({ reloginFromHome, rescanFromHome, onAccountSaved, showReloginModal, dailyEvents, dailyEventCategory, visibleDailyEvents, events, displayName, watchlistRipe, filter })\n</script>');
     const { descriptor } = compiler.parse(source, { filename });
     const code = compiler.compileScript(descriptor, { id: 'wx-dashboard-test' }).content;
     const stub = { __esModule: true, default: {} };
@@ -307,14 +385,17 @@ function dashboardHarness() {
             delete: async () => ({ data: { ok: true } }),
         } },
         '@/components/ui/BaseButton.vue': stub, '@/components/ui/BaseInput.vue': stub,
-        '@/components/ui/BaseSelect.vue': stub, '@/components/AccountModal.vue': stub,
-        '@/components/SessionRuntimeStatus.vue': stub,
+        '@/components/ui/BaseSelect.vue': stub, '@/components/AccountDialog': stub,
+        '@/components/overview/FarmHeader.vue': stub, '@/components/overview/RequestProfile.vue': stub,
+        '@/components/overview/ResourceBalances.vue': stub, '@/components/CheckCountdowns.vue': stub, '@/components/DailyEarnings.vue': stub,
+        '@/utils/duration': evaluate(fs.readFileSync(path.join(root, 'web/src/utils/duration.ts'), 'utf8'), {}),
         '@/stores/account': { useAccountStore },
         '@/stores/bag': { useBagStore },
         '@/stores/status': { useStatusStore },
         '@/stores/toast': { useToastStore },
         '@/utils/number-format': { formatCouponAmount: v => v, formatGoldAmount: v => v, formatGoldBeanAmount: v => v },
         '@/utils/automation-observability': evaluate(fs.readFileSync(path.join(root, 'web/src/utils/automation-observability.ts'), 'utf8'), {}),
+        '@/utils/accountRecovery': evaluate(fs.readFileSync(path.join(root, 'web/src/utils/accountRecovery.ts'), 'utf8'), {}),
     }, { localStorage: storage, window: { setInterval: () => 0, clearInterval: () => {} } }).default;
     Dashboard.render = () => null;
     const renderer = vue.createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode: () => null, nextSibling: () => null });
@@ -327,7 +408,7 @@ function dashboardHarness() {
         accountStore.currentAccount = target;
         accountStore.currentAccountId = target.id;
     };
-    return { app, instance: () => instance, accountStore, statusStore: undefined, switchAccount, reloginCalls, toasts, fetchAccountCalls: h.fetchAccountCalls, clearCalls: h.clearCalls, setResponder: fn => { responder = fn; }, setFetchAccountsError: err => { h.fetchAccountsError = err; } };
+    return { app, instance: () => instance, accountStore, statusStore: useStatusStore(piniaInstance), switchAccount, reloginCalls, toasts, fetchAccountCalls: h.fetchAccountCalls, clearCalls: h.clearCalls, setResponder: fn => { responder = fn; }, setFetchAccountsError: err => { h.fetchAccountsError = err; } };
 }
 
 test('真实Dashboard按动作类别筛今日事件，运行查询单独筛选，切账号即时清旧事件', async () => {
@@ -456,15 +537,16 @@ function statusHarness(currentAccountId = 'account-a') {
         state: () => ({ currentAccountId, currentAccount: { id: currentAccountId, platform: 'wx' } }),
     });
     const pendingRequests = [];
+    const socketHandlers = new Map();
     const useStatusStore = evaluate(fs.readFileSync(path.join(root, 'web/src/stores/status.ts'), 'utf8'), {
         vue, pinia,
         '@vueuse/core': { useStorage: () => vue.ref('fixture-token') },
-        'socket.io-client': { io: () => ({ on() {}, off() {}, connect() {}, disconnect() {}, close() {} }) },
+        'socket.io-client': { io: () => ({ on(name, handler) { socketHandlers.set(name, handler); }, off() {}, connect() {}, disconnect() {}, close() {} }) },
         '@/api': { __esModule: true, default: { get: () => { const p = deferred(); pendingRequests.push(p); return p.promise; } } },
         '@/stores/account': { useAccountStore },
     }).useStatusStore;
     pinia.setActivePinia(piniaInstance);
-    return { store: useStatusStore(piniaInstance), pendingRequests, accountStore: useAccountStore(piniaInstance) };
+    return { store: useStatusStore(piniaInstance), pendingRequests, socketHandlers, accountStore: useAccountStore(piniaInstance) };
 }
 
 test('扫码清缓存后：旧 HTTP 成功/错误不回填，旧 finally 不结束新 loading', async () => {
@@ -651,5 +733,423 @@ test('late startup feedback after switching account is discarded', async () => {
         await poll;
         assert.deepEqual(h.emitted, ['close']);
         assert.deepEqual(h.notices, []);
+    } finally { h.app.unmount(); }
+});
+
+for (const [state, recovery, notice, savedId] of [
+    ['submitted', {}, /已保存.*已提交登录.*等待账号上线/, 'created-account'],
+    ['not_started', { retryAvailable: true, recoveryQueued: true }, /已保存.*尚未提交.*已安排重试/, 'created-account'],
+    ['not_started', { retryAvailable: true, recoveryQueued: false }, /已保存.*尚未提交.*重试登录农场/, 'created-account'],
+    ['not_started', {}, /已保存.*尚未提交.*查看账号状态/, 'created-account'],
+    ['not_started', { statusCheckRequired: true }, /已保存.*暂未确认.*查看账号状态/, 'created-account'],
+    [undefined, {}, /已保存.*查看登录状态/, undefined],
+]) {
+    test(`new scan shows saved state and safely refreshes the account (${state}, ${JSON.stringify(recovery)})`, async () => {
+        const h = modalHarness(true, null);
+        try {
+            h.setSaveResponder(async () => ({ data: {
+                ok: true,
+                startup: state
+                    ? { state, queued: state === 'submitted', accountId: 'created-account', ...recovery }
+                    : { queued: true },
+                data: { accounts: [{ id: 'created-account' }, { id: 'other-account' }] },
+            } }));
+            await vue.nextTick();
+            const poll = h.intervals[0].callback();
+            await vue.nextTick();
+            h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+            await poll;
+            assert.equal(h.saves.length, 1);
+            assert.equal(h.saves[0].id, undefined);
+            assert.equal(h.notices.length, 1);
+            assert.match(h.notices[0], notice);
+            if (state !== 'submitted') assert.doesNotMatch(h.notices[0], /已提交登录|上线/);
+            assert.deepEqual(h.emitted, [savedId, 'close']);
+            assert.equal(h.wx.uuid, '');
+        } finally { h.app.unmount(); }
+    });
+}
+
+test('superseded new scan displays the current-state message without emitting a different account', async () => {
+    const h = modalHarness(true, null);
+    try {
+        h.setSaveResponder(async () => ({ data: {
+            ok: true,
+            startup: { state: 'superseded', queued: false },
+            data: { accounts: [{ id: 'other-account' }] },
+        } }));
+        await vue.nextTick();
+        const poll = h.intervals[0].callback();
+        await vue.nextTick();
+        h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+        await poll;
+        assert.match(h.instance().errorMessage, /扫码已被.*取代/);
+        assert.deepEqual(h.emitted, []);
+        assert.deepEqual(h.notices, []);
+        assert.equal(h.wx.uuid, '');
+    } finally { h.app.unmount(); }
+});
+
+for (const change of ['target', 'reopen', 'unmount']) {
+    test(`late new scan save response is discarded after ${change}`, async () => {
+        const h = modalHarness(true, null);
+        const saving = deferred();
+        const saveEntered = deferred();
+        h.setSaveResponder(() => {
+            saveEntered.resolve();
+            return saving.promise;
+        });
+        let mounted = true;
+        try {
+            await vue.nextTick();
+            const poll = h.intervals[0].callback();
+            await vue.nextTick();
+            h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+            await saveEntered.promise;
+            assert.equal(h.saves.length, 1);
+            if (change === 'target') {
+                h.props.editData = { id: 'other-account', name: 'other' };
+                await vue.nextTick();
+            } else if (change === 'reopen') {
+                h.props.show = false;
+                await vue.nextTick();
+                h.props.show = true;
+                await vue.nextTick();
+            } else {
+                h.app.unmount();
+                mounted = false;
+            }
+            saving.resolve({ data: { ok: true, startup: {
+                state: 'submitted', queued: true, accountId: 'created-account',
+            } } });
+            await poll;
+            assert.deepEqual(h.emitted, change === 'target' ? ['close'] : []);
+            assert.deepEqual(h.notices, []);
+            if (change === 'reopen') {
+                assert.equal(h.wx.uuid, 'session-2');
+                assert.equal(h.intervals[0].active, true);
+                assert.equal(h.instance().loading, false);
+            }
+        } finally { if (mounted) h.app.unmount(); }
+    });
+}
+
+test('扫码能力按需读取，切换面板会话立即撤销二维码与旧配置读取', async () => {
+    const oldConfig = deferred();
+    const h = storeHarness(init => init.headers['x-admin-token'] === panelSession('a') ? oldConfig.promise
+        : Promise.resolve(response({ ok: true, config: { autoAddAccount: false, apiBase: 'ignore-me' } })));
+    assert.equal(h.configs.length, 0);
+    const old = h.store.getQRCode();
+    assert.equal(h.configs.length, 1);
+    const first = h.calls.at(-1);
+    assert.equal(first.token, panelSession('a'));
+    h.user.token = panelSession('b');
+    assert.equal(first.signal.aborted, true);
+    assert.equal(h.configs[0].signal.aborted, true);
+    assert.equal(h.store.status, 'idle');
+    await ready(h, 'fresh');
+    assert.equal(h.calls.at(-1).token, panelSession('b'));
+    assert.equal(h.configs.length, 2);
+    assert.equal(h.store.config.autoAddAccount, false);
+    assert.equal(Object.hasOwn(h.store.config, 'apiBase'), false);
+    oldConfig.resolve(response({ ok: true, config: { autoAddAccount: true } }));
+    first.resolve(qr('expired'));
+    assert.equal(await old, false);
+    assert.equal(h.store.uuid, 'fresh');
+    assert.equal(h.store.config.autoAddAccount, false);
+    const check = h.store.checkLogin();
+    h.user.token = '';
+    assert.equal(h.calls.at(-1).signal.aborted, true);
+    h.calls.at(-1).resolve(response({ code: 0, data: { wxid: 'old' } }));
+    assert.equal((await check).success, false);
+    assert.equal(h.store.wxid, '');
+    assert.equal(h.store.uuid, '');
+    assert.equal(h.store.qrCode, null);
+});
+
+test('配置读取失败时不自动新增账号，空的二维码不能进入扫码轮询', async () => {
+    const h = storeHarness(async () => { throw new Error('fixture offline'); });
+    await ready(h);
+    assert.equal(h.store.config.autoAddAccount, false);
+    for (const result of [{ Success: true, Data: {} }, { code: 0, data: { uuid: 'partial' } }]) {
+        const loading = h.store.getQRCode();
+        h.calls.at(-1).resolve(response(result));
+        assert.equal(await loading, false);
+        assert.equal(h.store.status, 'error');
+        assert.equal(h.store.uuid, '');
+        assert.equal(h.store.qrCreatedAt, 0);
+    }
+});
+
+function panelUserHarness() {
+    const calls = [];
+    const send = url => {
+        const request = deferred();
+        calls.push({ url, ...request });
+        return request.promise;
+    };
+    const useStore = evaluate(fs.readFileSync(path.join(root, 'web/src/stores/user.ts'), 'utf8'), {
+        pinia, vue, '@vueuse/core': { useStorage: (_, initial) => vue.ref(initial) },
+        '@/api': { __esModule: true, default: { get: send, post: send } },
+    }).useUserStore;
+    return { calls, user: useStore(pinia.createPinia()) };
+}
+function panelLogin(name) {
+    return { data: { ok: true, data: { user: { username: name }, role: 'user', token: panelSession(name), card: null } } };
+}
+
+test('管理员会话旧资料和迟到的退出响应不能覆盖后续登录，登录不打开微信授权', async () => {
+    const { user, calls } = panelUserHarness();
+    user.token = panelSession('first');
+    const info = user.fetchUserInfo();
+    const leaving = user.logout();
+    const next = user.login('next', 'fixture');
+    calls[2].resolve(panelLogin('next'));
+    assert.equal((await next).ok, true);
+    calls[1].resolve({ data: { ok: true } });
+    calls[0].resolve({ data: { ok: true, data: { username: 'first', role: 'super_admin' } } });
+    await leaving;
+    assert.equal((await info).ok, false);
+    assert.equal(user.token, panelSession('next'));
+    assert.equal(user.username, 'next');
+    assert.equal(user.isAdmin, false);
+    assert.deepEqual(calls.map(call => call.url), ['/api/user/me', '/api/logout', '/api/login']);
+});
+
+test('同一面板并发登录只接受最后一次操作，登出使在途登录失效', async () => {
+    const { user, calls } = panelUserHarness();
+    const old = user.login('older', 'fixture');
+    const fresh = user.login('newer', 'fixture');
+    calls[1].resolve(panelLogin('newer'));
+    assert.equal((await fresh).ok, true);
+    calls[0].resolve(panelLogin('older'));
+    assert.equal((await old).ok, false);
+    assert.equal(user.username, 'newer');
+    const stale = user.login('stale', 'fixture');
+    const leaving = user.logout();
+    calls[3].resolve({ data: { ok: true } });
+    await leaving;
+    calls[2].resolve(panelLogin('stale'));
+    assert.equal((await stale).ok, false);
+    assert.equal(user.token, '');
+    assert.equal(user.userInfo, null);
+});
+
+test('相同二维码的并发轮询或换码只有一个请求，迟到轮询不覆盖确认结果', async () => {
+    const h = storeHarness();
+    const invalid = h.store.getFarmCode('not-confirmed');
+    assert.equal(h.calls.length, 0);
+    assert.equal((await invalid).success, false);
+    await ready(h);
+    const poll = h.store.checkLogin();
+    const duplicated = h.store.checkLogin();
+    assert.equal(h.calls.length, 2);
+    assert.equal((await duplicated).success, false);
+    h.calls.at(-1).resolve(response({ Success: true, Data: { acctSectResp: { userName: 'fixture-user' } } }));
+    assert.equal((await poll).success, true);
+    const exchange = h.store.getFarmCode();
+    const duplicateExchange = h.store.getFarmCode();
+    const outOfOrder = h.store.checkLogin();
+    assert.equal(h.calls.length, 3);
+    assert.equal((await duplicateExchange).success, false);
+    assert.equal((await outOfOrder).success, false);
+    h.calls.at(-1).resolve(response({ code: 0, Data: { Code: 'fixture-code' } }));
+    assert.equal((await exchange).code, 'fixture-code');
+    assert.equal(h.store.status, 'success');
+});
+
+test('旧服务保留大写 Data 的二维码，原生明确拒绝不能回退采用旧字段', async () => {
+    for (const valid of [true, false]) {
+        const h = storeHarness();
+        const pending = h.store.getQRCode();
+        h.calls.at(-1).resolve(response({ ...(!valid && { Success: false }), code: 0, Data: { Uuid: 'fixture-id', QrBase64: 'fixture-image' } }));
+        assert.equal(await pending, valid);
+        assert.equal(h.store.uuid, valid ? 'fixture-id' : '');
+    }
+});
+
+test('运行日志只保留最新筛选结果，旧授权的日志不得在清空后回填', async () => {
+    const { store, pendingRequests } = statusHarness();
+    const first = store.fetchLogs('account-a', { module: 'farm' });
+    const second = store.fetchLogs('account-a', { module: 'ranch' });
+    pendingRequests[1].resolve({ data: { ok: true, data: [{ msg: 'ranch' }] } });
+    await second;
+    pendingRequests[0].resolve({ data: { ok: true, data: [{ msg: 'farm' }] } });
+    await first;
+    assert.equal(store.logs[0]?.msg, 'ranch');
+
+    const previous = store.fetchLogs('account-a');
+    const account = store.fetchAccountLogs('account-a');
+    store.clearAccountScopedData();
+    pendingRequests[2].resolve({ data: { ok: true, data: [{ msg: 'old' }] } });
+    pendingRequests[3].resolve({ data: [{ accountId: 'account-a', msg: 'old' }] });
+    await Promise.all([previous, account]);
+    assert.equal(store.logs.length, 0);
+    assert.equal(store.accountLogs.length, 0);
+});
+
+test('重点好友倒计时不改写实时快照，离开概览后恢复日志订阅', async () => {
+    const h = dashboardHarness();
+    const dash = h.instance();
+    await vue.nextTick();
+    const ripeAt = Date.now() + 65000;
+    const row = { gid: 123, name: '青山', ripeAt, remainSec: 12 };
+    h.statusStore.status = { connection: { connected: true }, status: { name: '同名' }, nextChecks: {}, watchlistRipe: [row] };
+    h.accountStore.currentAccount.name = '同名';
+    await vue.nextTick();
+    assert.equal(dash.displayName, '同名');
+    assert.equal(row.remainSec, 12);
+    assert.equal(dash.watchlistRipe.length, 1);
+    h.statusStore.status = { connection: { connected: false } };
+    await vue.nextTick();
+    assert.equal(dash.watchlistRipe.length, 0);
+    dash.filter.module = 'farm';
+    await vue.nextTick();
+    assert.equal(h.statusStore.realtimeLogsEnabled, false);
+    h.app.unmount();
+    assert.equal(h.statusStore.realtimeLogsEnabled, true);
+});
+
+
+test('切换账号后忽略旧房间与全局快照，当前账号的清空通知仍生效', () => {
+    const { store, socketHandlers } = statusHarness();
+    store.connectRealtime('account-a');
+    const push = accountId => {
+        for (const name of ['logs:snapshot', 'account-logs:snapshot']) {
+            socketHandlers.get(name)({ accountId, logs: [{ accountId, msg: accountId }] });
+        }
+    };
+    push('account-a');
+    push('all');
+    push('old-account');
+    assert.equal(store.logs[0]?.msg, 'account-a');
+    assert.equal(store.accountLogs[0]?.msg, 'account-a');
+    store.setRealtimeLogsEnabled(false);
+    socketHandlers.get('logs:snapshot')({ accountId: 'account-a', logs: [] });
+    assert.equal(store.logs.length, 1);
+    store.setRealtimeLogsEnabled(true);
+    for (const name of ['logs:snapshot', 'account-logs:snapshot']) {
+        socketHandlers.get(name)({ accountId: 'account-a', logs: [] });
+    }
+    assert.equal(store.logs.length, 0);
+    assert.equal(store.accountLogs.length, 0);
+});
+
+test('closing a native QR releases the old flow, and a refused callback retires the unusable image', async () => {
+    const h = storeHarness();
+    async function nativeQr() {
+        const pending = h.store.getQRCode();
+        h.calls.at(-1).resolve(response({ Success: true, Data: { Uuid: 'fixture-session', QrBase64: 'fixture', CanCancel: true } }));
+        assert.equal(await pending, true);
+    }
+    await nativeQr();
+    h.store.resetState();
+    assert.deepEqual(h.calls.at(-1).body, { action: 'cancelqr', uuid: 'fixture-session' });
+    h.calls.at(-1).resolve(response({ Success: true }));
+    await nativeQr();
+    const pending = h.store.checkLogin();
+    h.calls.at(-1).resolve(response({ Success: false, definitive: true, Message: '微信授权兑换失败（HTTP 403）' }));
+    assert.equal((await pending).success, false);
+    assert.equal(h.store.qrCode, null);
+    assert.equal(h.store.statusMessage, '');
+    assert.match(h.store.errorMessage, /403/);
+    await nativeQr();
+    const sent = h.calls.length;
+    h.user.token = panelSession('other');
+    assert.equal(h.calls.length, sent);
+});
+
+test('扫码后只等待手机确认，确认时撤下二维码但保留当次换码和重试资格', async () => {
+    const h = storeHarness();
+    await ready(h);
+    const scanned = h.store.checkLogin();
+    h.calls.at(-1).resolve(response({ Success: true, Data: { status: 1 } }));
+    assert.equal((await scanned).success, false);
+    assert.equal(h.store.waitingForPhone, true);
+    const confirmed = h.store.checkLogin();
+    assert.match(h.store.statusMessage, /手机确认/);
+    assert.equal(h.store.waitingForPhone, true);
+    h.calls.at(-1).resolve(response({ Success: true, Data: { acctSectResp: { userName: 'fixture-user' } } }));
+    assert.equal((await confirmed).success, true);
+    assert.equal(h.store.qrCode, null);
+    assert.equal(h.store.waitingForPhone, false);
+    assert.doesNotMatch(h.store.statusMessage, /登录成功/);
+    const exchange = h.store.getFarmCode();
+    assert.equal(h.calls.at(-1).body.sessionId, 'session-a');
+    h.calls.at(-1).resolve(response({ Success: false, Message: 'temporary' }));
+    await exchange;
+    assert.equal(h.store.canRetryFarmCode(), true);
+    assert.equal(h.store.statusMessage, '');
+    assert.equal(h.store.qrCode, null);
+    h.store.resetState();
+    assert.deepEqual(h.calls.map(c => c.body.action), ['getqr', 'checkqr', 'checkqr', 'jslogin']);
+});
+
+test('确认后的换码和慢保存期间收起扫码层，不得刷新、重复保存或提前报告成功', async () => {
+    const h = modalHarness();
+    const saving = deferred();
+    h.setSaveResponder(() => saving.promise);
+    try {
+        await vue.nextTick();
+        assert.ok(h.instance().wxQrImageSrc);
+        h.wx.waitingForPhone = true;
+        assert.equal(h.instance().wxQrImageSrc, '');
+        h.wx.waitingForPhone = false;
+        const work = h.intervals[0].callback();
+        await vue.nextTick();
+        assert.equal(h.instance().finishing, true);
+        assert.equal(h.instance().wxQrImageSrc, '');
+        assert.equal(h.intervals[0].active, false);
+        h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+        await vue.nextTick(); await vue.nextTick();
+        assert.equal(h.instance().loading, true);
+        assert.equal(h.instance().finishing, true);
+        await h.instance().loadWxQRCode();
+        await h.intervals[0].callback();
+        assert.equal(h.qrCount(), 1);
+        assert.equal(h.saves.length, 1);
+        assert.deepEqual(h.notices, []);
+        assert.deepEqual(h.emitted, []);
+        saving.resolve({ data: { ok: true, startup: { state: 'submitted' } } });
+        await work;
+        assert.equal(h.instance().finishing, false);
+        assert.deepEqual(h.emitted, ['account-a', 'close']);
+        assert.equal(h.notices.length, 1);
+        assert.equal(h.wx.uuid, '');
+    } finally { h.app.unmount(); }
+});
+
+test('已保存并排期重试的重扫只提示一次并收起，不停留在空白取码页', async () => {
+    const h = modalHarness();
+    try {
+        h.setSaveResponder(async () => ({ data: { ok: true, startup: { state: 'not_started', recoveryQueued: true, retryAvailable: true } } }));
+        await vue.nextTick();
+        const work = h.intervals[0].callback();
+        h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+        await work;
+        assert.deepEqual(h.emitted, ['account-a', 'close']);
+        assert.equal(h.notices.length, 1);
+        assert.match(h.notices[0], /尚未提交.*已安排重试/);
+        assert.equal(h.wx.uuid, '');
+        assert.equal(h.qrCount(), 1);
+    } finally { h.app.unmount(); }
+});
+
+test('保存失败仍可操作，已确认的旧二维码不再可见', async () => {
+    const h = modalHarness();
+    try {
+        h.setSaveResponder(async () => ({ data: { ok: false, error: 'fixture failure' } }));
+        await vue.nextTick();
+        const work = h.intervals[0].callback();
+        h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+        await work;
+        assert.equal(h.instance().finishing, false);
+        assert.equal(h.instance().wxQrImageSrc, '');
+        assert.match(h.instance().errorMessage, /fixture failure/);
+        assert.deepEqual(h.emitted, []);
+        await h.instance().loadWxQRCode();
+        assert.equal(h.qrCount(), 2);
+        assert.equal(h.instance().errorMessage, '');
+        assert.ok(h.instance().wxQrImageSrc);
     } finally { h.app.unmount(); }
 });

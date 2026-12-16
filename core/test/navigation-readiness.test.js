@@ -30,10 +30,16 @@ function layoutComponent() {
     return evaluate(result.content, {
         vue: { ...vue, Transition: { setup: (_props, { attrs, slots }) => () => vue.h(vue.BaseTransition, { ...attrs, onLeave: (_el, done) => queueMicrotask(done) }, slots) } },
         pinia: { storeToRefs: value => value },
+        'vue-router': routerLib,
+        '@/router/menu': evaluate(fs.readFileSync(path.join(root, 'web/src/router/menu.ts'), 'utf8'), {}),
         '@/stores/app': { useAppStore: () => store },
         '@/components/shop/MysteryMerchantBanner.vue': stub,
         '@/components/Sidebar.vue': stub,
         '@/components/TopAccountMenu.vue': stub,
+        '@/components/AccountModal.vue': stub,
+        '@/components/AccountDialog': evaluate(fs.readFileSync(path.join(root, 'web/src/components/AccountDialog.ts'), 'utf8'), {
+            vue, '@/stores/account': { useAccountStore: () => ({}) }, '@/stores/toast': { useToastStore: () => ({}) },
+        }),
     }).default;
 }
 function node(tag, text = '') { return { tag, text, children: [], parent: null }; }

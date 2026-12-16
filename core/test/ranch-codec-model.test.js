@@ -12,6 +12,27 @@ const HUGE = '9007199254740993';
 const NOW = 1700000000000;
 const dto = (type, value) => codec.decode(type, codec.encode(type, value));
 
+test('独立编码核对巨大幼崽字段、轮换集市的货架、数量与期次，保留 64 位商品号', () => {
+    const wire = protobuf.Writer.create;
+    const exchange = wire().uint32(8).int64(HUGE).uint32(16).int32(2).uint32(24).int64('20261215').uint32(32).int32(3).finish();
+    assert.deepEqual(codec.encode('ExchangeRequest', { goods_id: HUGE, count: 2, period_day: '20261215', round_index: 3 }), exchange);
+    const cub = wire().uint32(8).int64(HUGE).uint32(16).int64('60002').uint32(24).int64('65002').finish();
+    assert.deepEqual(codec.encode('PlaceAnimalItem', { ranch_inst_id: HUGE, animal_id: '60002', giant_cub_item_id: '65002' }), cub);
+    const card = wire().uint32(8).int32(1).uint32(16).int32(2).uint32(24).int64(7001).uint32(32).int64(3)
+        .uint32(40).int64(7002).uint32(48).int64(10).uint32(56).int64(8).uint32(64).int64(1700000000)
+        .uint32(72).int64(1700003600).uint32(80).int64(4).uint32(88).int64(1).uint32(104).int64(HUGE).finish();
+    const shelf = wire().uint32(8).int32(1).uint32(18).string('集市').finish();
+    const response = wire().uint32(8).bool(true).uint32(16).bool(true).uint32(24).int64('20261215')
+        .uint32(32).int32(3).uint32(42).bytes(shelf).uint32(50).bytes(card).finish();
+    const reply = codec.decode('MarketReply', response);
+    assert.equal(reply.period_day, '20261215');
+    assert.equal(reply.round_index, 3);
+    assert.deepEqual(reply.shelves, [{ shelf_id: 1, shelf_name: '集市' }]);
+    assert.deepEqual(reply.goods[0], { shelf_id: 1, slot: 2, item_id: '7001', item_count: '3', cost_item_id: '7002',
+        cost_count: '10', discount_price: '8', discount_start_time: '1700000000', discount_end_time: '1700003600',
+        limit_count: '4', limit_used: '1', buy_conds: [], goods_id: HUGE });
+});
+
 function fixture() {
     return {
         cells: dto('AllCellsReply', { facilities: [
@@ -63,25 +84,36 @@ test('牧场商场礼包 wire 区分场景、限购、状态和零价格', () =>
     assert.deepEqual([...codec.encode('RanchMallListRequest', { slot_type: 6, is_manual_open: true, global_scene_id: 2 })],
         [8, 6, 16, 1, 24, 2]);
     assert.deepEqual([...codec.encode('RanchMallPurchaseRequest', { goods_id: '2001', count: '1' })], [8, 209, 15, 16, 1]);
-    const makeList = price => {
+    const makeList = (price, count = 1) => {
         const wire = protobuf.Writer.create().uint32(10).fork()
-            .uint32(8).int64(2001).uint32(34).fork().uint32(8).int64(80021).uint32(16).int64(1).ldelim()
+            .uint32(8).int64(2001).uint32(34).fork().uint32(8).int64(80021).uint32(16).int64(count).ldelim()
             .uint32(48).bool(true).uint32(58).fork().uint32(8).int32(1).uint32(24).int64(1).ldelim()
             .uint32(64).bool(true);
         if (price) wire.uint32(42).bytes(price);
         return codec.decode('RanchMallListReply', wire.ldelim().finish());
     };
-    assert.equal(model.mallGiftStatus(makeList(Buffer.from([16, 0]))), 'ready');
-    assert.equal(model.mallGiftStatus(makeList(Buffer.alloc(0))), 'ready');
-    assert.equal(model.mallGiftStatus(makeList()), 'unconfirmed');
-    assert.equal(model.mallGiftStatus(makeList(Buffer.from([16, 1]))), 'unconfirmed');
-    assert.equal(model.mallGiftStatus(makeList(Buffer.from([8, 1]))), 'unconfirmed');
-    assert.equal(model.mallGiftStatus(makeList(Buffer.from([8, 1, 16, 0]))), 'ready');
+    const before = Date.parse('2026-12-05T00:00:00+08:00') - 1;
+    const previousDay = model.ranchDay(before);
+    const currentDay = model.ranchDay(before + 1);
+    const status = (list, day = previousDay) => model.mallGiftOffer(list, day).status;
+    assert.equal(status(makeList(Buffer.from([16, 0]))), 'ready');
+    assert.equal(status(makeList(Buffer.alloc(0))), 'ready');
+    assert.equal(status(makeList()), 'unconfirmed');
+    assert.equal(status(makeList(Buffer.from([16, 1]))), 'unconfirmed');
+    assert.equal(status(makeList(Buffer.from([8, 1]))), 'unconfirmed');
+    assert.equal(status(makeList(Buffer.from([8, 1, 16, 0]))), 'ready');
+    const fiveCans = makeList(Buffer.alloc(0), 5);
+    assert.equal(status(fiveCans), 'ready');
+    assert.equal(status(makeList(Buffer.alloc(0)), currentDay), 'ready');
+    assert.equal(status(makeList(Buffer.alloc(0), 0), currentDay), 'unconfirmed');
+    assert.equal(model.mallGiftOffer(fiveCans, currentDay).reward.count, '5');
+    assert.deepEqual(model.normalizeState({ ...fixture(), mallGift: fiveCans, mallGiftDay: previousDay }, before + 1).mallGift,
+        { status: 'unconfirmed' });
     const receipt = codec.decode('RanchMallPurchaseReply', protobuf.Writer.create().uint32(8).int64(2001).uint32(16).bool(true)
         .uint32(26).fork().uint32(8).int64(80021).uint32(16).int64(1).ldelim()
         .uint32(42).fork().uint32(8).int32(1).uint32(16).int64(1).uint32(24).int64(1).ldelim().finish());
     assert.equal(receipt.success, true);
-    assert.equal(model.mallGiftReward(receipt.reward_items), true);
+    assert.equal(model.mallGiftReward(receipt.reward_items, { id: '80021', count: '1' }), true);
     assert.equal(model.dailyMallLimit(receipt.purchase_limit, '1'), true);
 });
 
@@ -104,6 +136,29 @@ test('numeric validation and balance distinguish known zero, locked and unavaila
     assert.equal(model.normalizeState(raw, NOW).tasksState, 'unavailable');
     raw.bag.global_scene_id = 1;
     assert.throws(() => model.normalizeState(raw, NOW), /场景/);
+});
+
+test('ranch inventory recognizes every catalogued giant harvest while requiring a physical stack and a live offer', () => {
+    const giants = require('../src/gameConfig/ItemInfo.json').filter(item => item.name.startsWith('巨大') && [106, 107].includes(item.type));
+    assert.ok(giants.length >= 56);
+    const quoted = (id, uid) => ({ id, uid, count: '1', show: { sells: [{ id: '1008', count: '7' }] } });
+    const stacks = giants.map((item, i) => quoted(item.id, String(BigInt(HUGE) + BigInt(i))));
+    const raw = fixture();
+    raw.bag = dto('GetBagReply', { global_scene_id: 2,
+        physical_items: [...stacks, quoted(65002, '1'), { id: 1065001, count: '1', uid: '2' },
+            { ...quoted(2065002, '3'), is_locked: true }, { ...quoted(1065002, '4'), show: { cond_sells: [{ id: '1008', count: '5' }] } }],
+        virtual_items: [quoted(1065002, '5')],
+    });
+    const { inventory } = model.normalizeState(raw, NOW);
+    assert.deepEqual(inventory.filter(row => row.canSell).map(row => [row.id, row.type, row.uid]),
+        giants.map((item, i) => [String(item.id), item.type, stacks[i].uid]));
+    const batch = model.planAction('sell', { all: true }, raw, NOW);
+    assert.deepEqual(batch.payload.items.map(row => row.uid), stacks.map(row => row.uid));
+    const auto = () => model.planAction('sell', { autoProducts: true }, raw, NOW).payload.items.map(row => row.uid);
+    const first = new Set(auto());
+    assert.equal(first.size, 50);
+    raw.bag.physical_items = raw.bag.physical_items.filter(item => !first.has(item.uid));
+    assert.deepEqual([...first, ...auto()], stacks.map(row => row.uid));
 });
 
 test('facility upgrade routes and independent wire fixtures preserve target, costs and int64 identifiers', () => {
@@ -225,6 +280,28 @@ test('buy cross-checks current shop, discounts, max count and exact BigInt affor
     assert.throws(() => model.planAction('buy', { shopId: 6, goodsId: '10002', count: 1 }, raw, NOW), /未确认/);
     raw.shopId = '5'; raw.shop.goods_list[0].item_id = '7001';
     assert.throws(() => model.planAction('buy', { shopId: 5, goodsId: '10002', count: 1 }, raw, NOW), /未确认/);
+});
+
+test('giant cub mappings require a verified species, husbandry type and the exact locked or available item', () => {
+    const raw = fixture();
+    const supported = model.metadata.animals.filter(row => row.giant_cub_item_id);
+    assert.equal(supported.length, 27);
+    assert.equal(new Set(supported.map(row => row.giant_cub_item_id)).size, supported.length);
+    for (const animal of supported) {
+        const itemId = String(animal.giant_cub_item_id);
+        raw.bag.physical_items = [{ id: itemId, count: '2' }];
+        raw.cells.facilities[0].ranch.husbandry_type = animal.husbandry_type === '窝' ? 1 : 2;
+        const input = { ranchId: HUGE, count: 1, itemId };
+        const plan = model.planAction('place', input, raw, NOW);
+        assert.deepEqual(plan.payload.items, [{ ranch_inst_id: HUGE, animal_id: String(animal.id), giant_cub_item_id: itemId }]);
+        assert.equal(plan.costItems[0].id, itemId);
+        assert.equal(plan.costItems[0].name, `巨大${animal.name}幼崽`);
+        raw.bag.physical_items[0].is_locked = true;
+        assert.throws(() => model.planAction('place', input, raw, NOW), /不足/);
+    }
+    raw.cells.facilities[0].ranch.husbandry_type = 1;
+    raw.bag.physical_items = [{ id: '65001', count: '1' }];
+    assert.throws(() => model.planAction('place', { ranchId: HUGE, count: 1, itemId: '65001' }, raw, NOW), /匹配/);
 });
 
 test('place verifies stock, kind and capacity; grass verifies exact machine stock and cap', () => {

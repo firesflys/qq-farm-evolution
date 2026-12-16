@@ -18,7 +18,7 @@ const props = defineProps<{
   initialTab?: string
 }>()
 
-const emit = defineEmits(['close', 'saved'])
+const emit = defineEmits(['close', 'saved', 'wxPending'])
 
 const CODE_QUERY_RE = /[?&]code=([^&]+)/i
 const QR_AUTO_REFRESH_MS = 110_000
@@ -51,6 +51,9 @@ interface CaptureFlowState {
 const activeTab = ref<'wx' | 'capture' | 'manual' | 'mengka_nt' | 'qq'>('manual')
 const loading = ref(false)
 const wxChecking = ref(false)
+// 收起扫码层不等于关闭本次会话。保留原账号和代次，等保存回执后再通知父组件。
+const wxFinishing = computed(() => activeTab.value === 'wx' && wxChecking.value && !!wxLoginStore.wxid)
+watch(wxFinishing, value => emit('wxPending', value), { flush: 'sync' })
 let modalGeneration = 0
 let ownsWxSession = false
 let confirmedWxLogin: null | { result: { wxid: string, nickname?: string, avatar?: string }, sessionId: string, panelSession: string, target: { id: any, name: string } | null, generation: number } = null
@@ -408,8 +411,9 @@ function shouldRefreshWxQr() {
 }
 
 async function loadWxQRCode() {
-  if (!props.show || activeTab.value !== 'wx' || wxLoginStore.isLoading)
+  if (!props.show || activeTab.value !== 'wx' || wxLoginStore.isLoading || wxFinishing.value)
     return
+  errorMessage.value = ''
   const requestGeneration = ++modalGeneration
   wxChecking.value = false
   stopWxCheck()
@@ -436,6 +440,8 @@ async function addAccount(
     const sessionKey = qqContext?.session ?? wxContext?.panelSession
     const config = qqContext || wxContext
       ? {
+          // An online rescan drains the previous host and verifies the new runtime before replying.
+          ...(wxContext ? { timeout: 120_000 } : {}),
           errorFeedback: 'consumer' as const,
           validateStatus: (status: number) => (status >= 200 && status < 300) || status === 401 || status === 403,
           transformRequest: [(body: any, headers: any) => {
@@ -458,28 +464,46 @@ async function addAccount(
       return
     }
     if (res.data.ok) {
-      if (wxContext?.target) {
+      if (wxContext) {
         const startup = res.data.startup
+        const target = wxContext.target
+        if (startup?.state === 'superseded') {
+          resetWxSession()
+          errorMessage.value = '本次扫码已被新的账号操作取代，请查看当前账号状态。'
+          return
+        }
         if (startup?.state === 'held_offline') {
           toast.info('微信授权已更新，账号继续保持不登录。')
         }
-        else if (startup?.state === 'submitted' || startup?.queued === true) {
+        else if (startup?.state === 'submitted' || (target && !startup?.state && startup?.queued === true)) {
           toast.info('微信授权已保存，已提交登录，请等待账号上线。', 5000)
         }
-        else {
-          resetWxSession()
-          errorMessage.value = startup?.state === 'superseded'
-            ? '本次扫码已被新的账号操作取代，请查看当前账号状态。'
-            : startup?.recoveryQueued
-              ? '微信授权已保存，登录尚未提交，系统已安排重试。'
-              : startup?.retryAvailable
-                ? '微信授权已保存，登录尚未提交。请打开「微信重新扫码」，选择该账号并重试登录农场。'
-                : '微信授权已保存，但登录尚未提交。请返回概览查看账号状态。'
-          return
+        else if (!target && startup?.statusCheckRequired === true) {
+          toast.info('微信授权已保存，启动结果暂未确认。请返回概览查看账号状态。', 5000)
         }
+        else if (target || startup?.state === 'not_started') {
+          const message = startup?.recoveryQueued
+            ? '微信授权已保存，登录尚未提交，系统已安排重试。'
+            : startup?.retryAvailable
+              ? '微信授权已保存，登录尚未提交。请打开「微信重新扫码」，选择该账号并重试登录农场。'
+              : '微信授权已保存，但登录尚未提交。请返回概览查看账号状态。'
+          if (target && !startup?.recoveryQueued) {
+            resetWxSession()
+            errorMessage.value = message
+            return
+          }
+          toast.info(message, 5000)
+        }
+        else {
+          toast.info('微信账号已保存，请返回概览查看登录状态。', 5000)
+        }
+        const createdId = typeof startup?.accountId === 'string' && startup.accountId
+          ? startup.accountId
+          : undefined
+        emit('saved', target?.id ?? createdId)
+        close()
+        return
       }
-      // 携带本次保存的账号 id：既有账号重扫 = target id；新增账号取回包
-      // 末位新账号。无 id（旧调用方/异常形态）保持 undefined 兼容。
       const savedList = res.data.data && Array.isArray(res.data.data.accounts)
         ? res.data.data.accounts
         : []
@@ -560,7 +584,7 @@ async function submitManual() {
 }
 
 const wxQrImageSrc = computed(() => {
-  if (!wxLoginStore.qrCode)
+  if (!wxLoginStore.qrCode || wxLoginStore.waitingForPhone || wxLoginStore.wxid)
     return ''
   if (wxLoginStore.qrCode.startsWith('data:'))
     return wxLoginStore.qrCode
@@ -652,12 +676,19 @@ onUnmounted(() => {
     window.removeEventListener('storage', checkQqSession)
   modalGeneration++
   stopWxCheck()
+  void cancelCaptureSession()
   resetWxSession()
 })
 </script>
 
 <template>
-  <div v-if="show" class="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50">
+  <div v-if="show && wxFinishing" role="status" class="pointer-events-none fixed inset-x-0 top-4 z-[9999] flex justify-center px-3">
+    <div class="flex items-center gap-2 rounded-lg px-4 py-3 text-sm shadow-lg" :style="{ background: 'var(--theme-bg)', color: 'var(--theme-text)' }">
+      <span aria-hidden="true" class="i-svg-spinners-90-ring-with-bg shrink-0 text-lg" :style="{ color: 'var(--theme-primary)' }" />
+      {{ loading ? '正在保存微信授权并提交登录…' : '微信已确认，正在获取农场登录码…' }}
+    </div>
+  </div>
+  <div v-else-if="show" class="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50">
     <div class="max-h-[90vh] max-w-md w-full overflow-hidden rounded-lg shadow-xl" :style="{ background: 'var(--theme-bg)' }">
       <div class="flex items-center justify-between border-b p-4" :style="{ borderColor: 'color-mix(in srgb, var(--theme-text) 10%, transparent)' }">
         <h3 class="text-lg font-semibold" :style="{ color: 'var(--theme-text)' }">
@@ -744,10 +775,10 @@ onUnmounted(() => {
               class="border rounded-lg p-2"
               :style="{ borderColor: 'color-mix(in srgb, var(--theme-text) 20%, transparent)', background: '#fff' }"
             >
-              <img :src="wxQrImageSrc" class="h-48 w-48">
+              <img :src="wxQrImageSrc" alt="微信登录二维码" class="h-48 w-48">
             </div>
             <div
-              v-else
+              v-else-if="!wxLoginStore.waitingForPhone && !wxLoginStore.wxid && !errorMessage && !wxLoginStore.errorMessage"
               class="h-48 w-48 flex cursor-pointer items-center justify-center rounded-lg transition-opacity hover:opacity-80"
               :style="{ background: 'color-mix(in srgb, var(--theme-bg) 90%, var(--theme-text))' }"
               role="button"
@@ -756,11 +787,11 @@ onUnmounted(() => {
               @keydown.enter.prevent="loadWxQRCode"
               @keydown.space.prevent="loadWxQRCode"
             >
-              <div v-if="wxLoginStore.isLoading" i-svg-spinners-90-ring-with-bg class="text-3xl" :style="{ color: 'var(--theme-primary)' }" />
+              <div v-if="wxLoginStore.isLoading" class="i-svg-spinners-90-ring-with-bg text-3xl" :style="{ color: 'var(--theme-primary)' }" />
               <span v-else class="text-sm" :style="{ color: 'var(--theme-text)' }">点击获取二维码</span>
             </div>
 
-            <p class="text-center text-sm" :style="{ color: 'var(--theme-text)' }">
+            <p v-if="wxLoginStore.statusMessage" role="status" class="text-center text-sm" :style="{ color: 'var(--theme-text)' }">
               {{ wxLoginStore.statusMessage }}
             </p>
 
@@ -772,12 +803,12 @@ onUnmounted(() => {
               重试获取 Code
             </BaseButton>
             <BaseButton variant="secondary" size="sm" :loading="wxLoginStore.isLoading" @click="loadWxQRCode">
-              {{ wxLoginStore.qrCode ? '刷新二维码' : '获取二维码' }}
+              {{ wxLoginStore.uuid ? '刷新二维码' : '获取二维码' }}
             </BaseButton>
           </div>
 
-          <div class="text-center text-xs opacity-60" :style="{ color: 'var(--theme-text)' }">
-            {{ editData ? '确认扫码后自动保存授权并提交登录。设为不登录的账号将保持原设置。' : '使用微信扫描二维码登录，成功后会自动添加账号' }}
+          <div v-if="wxQrImageSrc" class="text-center text-xs opacity-60" :style="{ color: 'var(--theme-text)' }">
+            {{ editData ? '确认扫码后自动保存授权并提交登录。设为不登录的账号将保持原设置。' : wxLoginStore.config.autoAddAccount ? '确认后自动添加微信账号。' : '确认后将自动填入登录码，请在手动填码页点击添加。' }}
           </div>
         </div>
 

@@ -1,5 +1,7 @@
+const { isTerminalConnectionError } = require('./connection-errors');
 const fs = require('node:fs'); const path = require('node:path');
-const { connectSession, processIsLive, bindingIdentity, privateJson } = require('./session-registry');
+const { connectSession } = require('./session-connection');
+const { processIsLive, bindingIdentity, pinnedSessionRoots } = require('./session-records');
 const { readLifecycleJournal } = require('./session-lifecycle-journal');
 function accountsAt(dataDir) {
   try { const value = JSON.parse(fs.readFileSync(path.join(dataDir, 'accounts.json'), 'utf8')); return value.accounts || []; }
@@ -80,7 +82,7 @@ async function verifySessionProofs({ dataDir, proofs = [], expectedBusinessCommi
         const genuineStop = lifecycle.events.find(event => event.hostId === proof.hostId
           && event.connectionEpoch >= proof.connectionEpoch && event.observedAt >= proof.observedAt
           && event.credentialGeneration === proof.credentialGeneration
-          && (['kickout', 'reconnect_failed'].includes(event.kind) || (event.kind === 'ws_error' && event.code === 400)));
+          && (['kickout', 'reconnect_failed'].includes(event.kind) || (event.kind === 'ws_error' && isTerminalConnectionError(event.code))));
         if (genuineStop && !processIsLive(proof.pid, proof.starttime)) {
           outcomes.push({ accountId: proof.accountId, state: 'upstream_disconnected', eventId: genuineStop.eventId }); continue;
         }
@@ -108,21 +110,5 @@ async function verifySessionProofs({ dataDir, proofs = [], expectedBusinessCommi
     } finally { found.client.close(); }
   }
   return { ok: true, outcomes };
-}
-function pinnedSessionRoots(dataDir) {
-  const roots = new Set(); const directory = path.join(dataDir, 'persistent-sessions');
-  try {
-    for (const name of fs.readdirSync(directory)) {
-      if (!/^[a-f0-9]{24}\.json$/.test(name)) continue;
-      let value;
-      try { value = privateJson(path.join(directory, name)); }
-      catch (error) { if (error.code === 'ENOENT') continue; throw error; }
-      if (!value.pid || !value.starttime || !processIsLive(value.pid, value.starttime)) continue;
-      for (const root of [value.sourceRoot, ...(value.businessRoots || [])]) {
-        if (typeof root === 'string' && path.isAbsolute(root)) roots.add(path.resolve(root));
-      }
-    }
-  } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  return roots;
 }
 module.exports = { accountsAt, collectSessionProofs, verifySessionProofs, pinnedSessionRoots };

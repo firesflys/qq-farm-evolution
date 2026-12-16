@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { CaptureConfig, LoginLinks, SystemConfig, WxConfig } from '@/composables/useAdminSystemConfig'
 import { ref, watch } from 'vue'
+import gameClientReference from '../../../../core/src/gameConfig/GameClientReference.json'
 import ProgramUpdateCard from '@/components/admin/ProgramUpdateCard.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
@@ -195,10 +196,10 @@ function handleLogoFileChange(event: Event) {
           </div>
           <div class="rounded-2xl bg-gray-50 px-4 py-3 text-sm text-gray-700 dark:bg-gray-900/40 dark:text-gray-200">
             <div class="text-xs text-gray-500 dark:text-gray-400">
-              默认版本
+              游戏资料参考版本
             </div>
             <div class="mt-1 font-semibold">
-              {{ defaultSystemConfig.clientVersion }}
+              <span :title="gameClientReference.source + ' @ ' + gameClientReference.commit">{{ gameClientReference.version }}</span>
             </div>
           </div>
         </div>
@@ -223,7 +224,7 @@ function handleLogoFileChange(event: Event) {
             v-model="localSystemConfig.clientVersion"
             label="客户端版本"
             type="text"
-            placeholder="1.17.0.4_20261117"
+            :placeholder="gameClientReference.version"
             class="col-span-2"
           />
           <div class="flex flex-col gap-1.5">

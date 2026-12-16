@@ -118,7 +118,10 @@ function makeHarness(t, options = {}) {
         else if (state.enterMode === 'budget') throw governed();
         else if (state.enterMode === 'ordinary') throw new Error('synthetic enter failure');
         else reply = { lands: [], at_home: false };
-      } else if (method === 'CheckCanOperate') reply = { can_operate: state.remoteCan, can_steal_num: 2 };
+      } else if (method === 'CheckCanOperate') {
+        if (state.precheckHook) await state.precheckHook();
+        reply = { can_operate: state.remoteCan, can_steal_num: 2 };
+      }
       else if (method === 'Leave') reply = {};
       else throw new Error(`unexpected mock transport method ${  method}`);
       state.sends.push({ method, at: clock.now });
@@ -182,7 +185,7 @@ function makeHarness(t, options = {}) {
     'services/friend-self-echo': { recordLandsBaseline: () => {} },
   })) overrides.set(path.join(root, 'core/src', `${rel  }.js`), exp);
   const modules = new Map();
-  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-visit', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
+  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-summary-schedule', 'friend-visit', 'friend-watchlist-state', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
   function load(file) {
     if (overrides.has(file)) return overrides.get(file);
     if (modules.has(file)) return modules.get(file).exports;
@@ -224,24 +227,29 @@ function workerEntry(h) {
   const to = source.indexOf('function scheduleUnifiedNextTick()', from);
   assert.ok(from > 0 && to > from);
   const b = h.behavior;
-  const sandbox = { ...b, Date, Math, process: { env: { FARM_ACCOUNT_ID: 'synthetic-budget-account' } },
+  const sandbox = { ...b, CONFIG: { stealRediscoveryMinutes: 1 }, Date, Math, process: { env: { FARM_ACCOUNT_ID: 'synthetic-budget-account' } },
     unifiedSchedulerRunning: true, loginReady: true, friendSyncPaused: false, stealTaskRunning: false,
-    nextFarmRunAt: h.clock.now + 1e9, nextHelpRunAt: h.clock.now + 1e9, nextStealRunAt: h.clock.now,
-    STEAL_IDLE_MS: 60000, OWN_HARVEST_RESERVE_MS: 10000,
+    nextFarmRunAt: h.clock.now + 1e9, helpRetryAt: 0, nextHelpRunAt: h.clock.now + 1e9, nextStealRunAt: h.clock.now,
+    STEAL_REDISCOVERY_MAX_MS: 480000, OWN_HARVEST_RESERVE_MS: 10000,
     PRIORITY_SUMMARY_FLOOR_MIN_MS: 60000, PRIORITY_SUMMARY_FLOOR_MAX_MS: 120000,
     getPauseRemainMs: () => h.state.pause, markIdleQuietUntil: () => {}, pauseAceReports: () => {}, resumeAceReports: () => {},
     getIdleProtectionUntil: () => 0,
     formatIdleRemain: String, log: () => {}, getAutomation: () => h.state.automation,
     ownHarvestDueAt: () => h.state.ownDue, armOwnHarvestGuard: () => {},
     nextScheduledStealAt: () => sandbox.nextStealRunAt,
-    getNextStealDueAtMs: () => h.orchestrator.getNextStealDueAtMs(),
+    hasPartialFriendStealTimes: h.orchestrator.hasPartialFriendStealTimes,
+    getNextFarmSummaryWakeAt: () => h.orchestrator.getNextFarmSummaryWakeAt(), getNextStealDueAtMs: () => h.orchestrator.getNextStealDueAtMs(),
     getNextWatchDueAt: h.watch.getNextWatchDueAt, getNextWatchlistStealDueAtMs: h.orchestrator.getNextWatchlistStealDueAtMs,
     mergeDueAt: require('../src/services/steal-schedule').mergeDueAt, armMaturitySentinel: () => {},
-    stealRediscoveryDelayMs: () => 60000, checkFriends: h.orchestrator.checkFriends,
+    checkFriends: h.orchestrator.checkFriends,
     isTransientNetworkError: () => false, runOwnHarvestStrike: async () => {},
     runFarmTick: async () => {}, runHelpTick: async () => {},
   };
-  return vm.runInNewContext(`${source.slice(from, to)  }\n;({runUnifiedTick,armStealWake,runStealTick})`, sandbox, { filename: 'worker.js#real-unified-scheduler' });
+  const checks = source.slice(source.indexOf('function helpExperienceCapped('), source.indexOf('function nextCheckStatus('));
+  const resolveDue = source.slice(source.indexOf('function resolveStealDueAt('), source.indexOf('function nextScheduledStealAt('));
+  return vm.runInNewContext(`${checks}
+${resolveDue}
+${source.slice(from, to)}\n;({runUnifiedTick,armStealWake,runStealTick,nextStealAt: () => nextStealRunAt})`, sandbox, { filename: 'worker.js#real-unified-scheduler' });
 }
 function dueFriend(gid, seconds, extra = {}) {
   return { gid, name: `合成好友${  gid}`, level: 10, plant: { ripe_time_sec: seconds, ...extra } };
@@ -310,7 +318,7 @@ test('force makes one protected composite attempt; normal error neutral and clea
   assert.equal(h.state.composites.length, 3, 'force retains own last-ten-seconds protection');
 });
 
-test('QQ partial neutral vs governed partial, multiple swallowed refusals advance only one level, fallback success honest', async t => {
+test('QQ partial reads leave ordinary failures neutral and stop on the first governed page', async t => {
   const h = makeHarness(t, { platform: 'qq' });
   const known = Array.from({ length: 105 }, (_, i) => 83001 + i);
   h.state.known = known;
@@ -328,14 +336,14 @@ test('QQ partial neutral vs governed partial, multiple swallowed refusals advanc
     throw governed();
   };
   await h.orchestrator.refreshFriendRipeSchedule({ force: true });
-  assert.equal(stateOf(h).gate.level, 1, 'two swallowed refusals advance one composite level');
+  assert.equal(stateOf(h).gate.level, 1, 'one total-budget refusal advances one composite level');
   h.state.known = known;
   h.state.summaryHandler = method => { if (method === 'SyncAll') return { game_friends: [dueFriend(83001, 100)] }; throw governed(); };
   await h.orchestrator.refreshFriendRipeSchedule({ force: true });
-  assert.equal(stateOf(h).gate.level, 2, 'successful fallback retains governed provenance');
+  assert.equal(stateOf(h).gate.level, 1, 'a forced call during the page hold does not send or advance the gate');
   assert.equal(h.state.composites.length, 3);
-  assert.equal(h.state.attempts.length, 10);
-  assert.equal(h.state.sends.length, 3);
+  assert.equal(h.state.attempts.length, 5);
+  assert.equal(h.state.sends.length, 2);
 });
 
 test('bounded QQ roster stops before the next batch or legacy fallback after its caller deadline', async t => {
@@ -372,7 +380,7 @@ for (const platform of ['qq', 'wechat']) test(`${platform  } actual composite ob
   assert.equal(h.state.attempts.length, attempts, 'pre-encoding failure has zero transport calls');
 });
 
-test('observer exceptions preserve original direct success and original failure object; QQ fallback error reconstruction and order unchanged', async t => {
+test('observer exceptions preserve original direct success and original failure object; QQ method refusal stops the manual list without an empty success or a fallback', async t => {
   const h = makeHarness(t);
   h.state.summaryMode = 'success';
   assert.deepEqual(await h.api.getAllFriends(false, () => { throw new Error('callback'); }), { game_friends: [] });
@@ -381,9 +389,9 @@ test('observer exceptions preserve original direct success and original failure 
   try { await h.api.getAllFriends(false, () => { throw new Error('callback'); }); } catch (err) { captured = err; }
   assert.equal(captured, original);
   const q = makeHarness(t, { platform: 'qq' }); const observations = [];
-  await assert.rejects(q.api.getAllFriends(false, obs => observations.push(obs)), /^Error: SyncAll: synthetic budget refusal \| GetAll: synthetic budget refusal$/);
-  assert.deepEqual(q.state.attempts.map(r => r.method), ['GetGameFriends', 'SyncAll', 'GetAll']);
-  assert.equal(observations.length, 1); assert.equal(observations[0].attempts, 3);
+  await assert.rejects(q.api.getAllFriends(false, obs => observations.push(obs)), /synthetic budget refusal/);
+  assert.deepEqual(q.state.attempts.map(r => r.method), ['GetGameFriends']);
+  assert.equal(observations.length, 1); assert.equal(observations[0].attempts, 1);
   assert.equal(observations[0].governedRejection, true);
 });
 
@@ -494,6 +502,49 @@ test('actual failed Enter retains evidence, actual empty land and already stolen
   assert.equal(stateOf(h).actionCache.length, 0, 'successful already-stolen observation clears');
 });
 
+test('a settled friend cannot re-arm old hints or delay another friend, and a later crop is discovered', async t => {
+  const h = makeHarness(t);
+  const old = dueFriend(81001, h.clock.now / 1000 - 3, { steal_plant_num: 2, ripe_fruit_id: 10 });
+  const other = dueFriend(81002, h.clock.now / 1000 + 20);
+  const start = h.clock.now;
+  h.state.summaryMode = 'success';
+  h.state.friends = [old, other];
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.deepEqual(h.state.visits.map(row => row.gid), [81001]);
+  for (const offset of [1000, 5000, 14000]) {
+    h.clock.now = start + offset;
+    seed(h, [old, other]);
+    assert.equal(h.orchestrator.getNextStealDueAtMs(), start + 20000);
+    assert.ok(!stateOf(h).actionCache.some(row => row.gid === 81001));
+  }
+  h.clock.now = start + 20000;
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.deepEqual(h.state.visits.map(row => row.gid), [81001, 81002]);
+  seed(h, [dueFriend(81001, 0, { steal_plant_num: 0 }), other]);
+  h.clock.now += 2000;
+  seed(h, [old, other]);
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), h.clock.now);
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.equal(h.state.visits.filter(row => row.gid === 81001).length, 2, 'empty to positive releases the same fruit type');
+});
+
+test('identical hints get one bounded recheck while a spent absolute time alone never re-arms', () => {
+  const { effectiveStealSummary } = require('../src/services/steal-schedule');
+  const start = Date.now();
+  const gid = 81001;
+  const spent = new Map([[gid, { checkedAt: start, until: start + 480000, count: 1 }]]);
+  const old = dueFriend(gid, start - 10000, { steal_plant_num: 1, weed_num: 2 });
+  const early = effectiveStealSummary(old, spent, start + 59999, 1);
+  assert.equal(early.plant.steal_plant_num, 0);
+  assert.equal(early.plant.weed_num, 2);
+  assert.equal(old.plant.steal_plant_num, 1);
+  assert.equal(effectiveStealSummary(old, spent, start + 60000, 1).plant.steal_plant_num, 1);
+  spent.set(gid, { checkedAt: start, until: start + 60000, count: 1 });
+  assert.equal(effectiveStealSummary(dueFriend(gid, start - 3000), spent, start + 480001, 1).plant.ripe_time_sec, 0);
+  const next = start + 700000;
+  assert.equal(effectiveStealSummary(dueFriend(gid, next), spent, start + 480002, 1).plant.ripe_time_sec, next);
+});
+
 test('90-second grace keeps original evidence after repeated refusal, skips and retryNeeded', async t => {
   const h = makeHarness(t); h.state.enterMode = 'budget';
   seed(h, [dueFriend(81001, 0, { steal_plant_num: 1 })]);
@@ -554,6 +605,32 @@ test('own last-ten-second protection and real unified pause prevent new friend r
   await worker.runUnifiedTick();
   assert.equal(h.state.composites.length, 0); assert.equal(h.state.visits.length, 0);
 });
+
+for (const scenario of ['ok', 'wrong farm', 'changed crop', 'revoked', 'inconclusive', 'not in roster', 'already stolen']) {
+  test(`linked maturity notification: ${scenario}`, async t => {
+    const h = makeHarness(t);
+    const gid = 81001;
+    let current = true;
+    const wireGuard = { role: 'visitor', smallId: 'sub', mainId: 'main', linkId: 'fixture' };
+    const linkedTarget = { gid, landIds: new Set([1]), crops: { 1: '701/1/100' }, current: () => current, wireGuard };
+    h.state.summaryMode = 'success';
+    h.state.friends = [dueFriend(scenario === 'not in roster' ? 81002 : gid, 0, { steal_plant_num: 3 })];
+    const lands = [1, 2].map(id => ({ id, plant: { id: 701, season: 1, stealable: true,
+      stealers: scenario === 'already stolen' ? [80001] : [],
+      phases: [{ phase: 6, begin_time: scenario === 'changed crop' ? 200 : 100 }] } }));
+    h.state.enterGate = { promise: Promise.resolve({ basic: { gid: scenario === 'wrong farm' ? 81002 : gid }, lands }) };
+    h.state.analyzer = { stealable: [1, 2], stealableInfo: [{ landId: 1, name: 'fixture' }] };
+    h.state.precheckHook = async () => {
+      if (scenario === 'revoked') current = false;
+      if (scenario === 'inconclusive') throw Object.assign(new Error('fixture'), { isServerBusinessError: true, serverErrorCode: 1000020 });
+    };
+    await h.orchestrator.checkFriends({ onlySteal: true, linkedTarget });
+    if (scenario === 'ok') {
+      assert.equal(h.state.harvests.length, 1);
+      assert.deepEqual([...h.state.harvests[0].lands], [1]);
+    } else assert.equal(h.state.harvests.length, 0);
+  });
+}
 
 test('a local communication budget rejection on entry sends no harvest request', async t => {
   const h = makeHarness(t); h.state.enterMode = 'budget';
@@ -772,4 +849,117 @@ test('retired fertilizer HOT cannot dispatch an extra visit during a summary ref
   assert.equal(h.watch.watchFriend(81001, '合成好友', { now: h.clock.now, ripeAt: h.clock.now + 1000, mode: 'hot', reason: 'fertilizer_count_decreased' }), false);
   assert.equal(h.watch.getNextWatchDueAt(), 0); await h.orchestrator.checkFriends({ onlySteal: true });
   assert.equal(h.state.visits.length, 0); assert.equal(h.state.composites.length, 1); assert.deepEqual(stateOf(h).gate, before);
+});
+
+test('a due crop defers farm help only while automatic crop stealing is enabled', async t => {
+  const h = makeHarness(t);
+  h.state.automation.friend_help = true;
+  h.state.summaryMode = 'success';
+  h.state.friends = [dueFriend(81001, 0, { steal_plant_num: 1, weed_num: 2 })];
+  let deferred = 0;
+  const help = () => h.orchestrator.checkFriends({ onlyHelp: true, onDeferred: () => { deferred++; } });
+  await help();
+  assert.equal(deferred, 1);
+  assert.deepEqual(h.state.visits, []);
+  h.state.automation.friend_steal = false;
+  await help();
+  assert.equal(deferred, 1);
+  assert.deepEqual(h.state.visits.map(visit => visit.gid), [81001]);
+  assert.deepEqual(h.state.harvests, []);
+});
+
+test('a partial roster keeps discovery alongside known farm maturity', async t => {
+  const h = makeHarness(t);
+  const worker = workerEntry(h);
+  const known = dueFriend(81001, 1800);
+  seed(h, [known, { gid: 81002, plant: {} }]);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), true);
+  worker.armStealWake(h.clock.now);
+  const first = worker.nextStealAt();
+  assert.equal(first, h.clock.now + 60_000);
+  h.clock.now += 30_000;
+  worker.armStealWake(h.clock.now, true);
+  assert.equal(worker.nextStealAt(), first, 'an unrelated known target cannot postpone discovery');
+  seed(h, [known]);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), false);
+  worker.armStealWake(h.clock.now);
+  assert.ok(worker.nextStealAt() >= h.clock.now + 1_800_000);
+  seed(h, [known], true);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), true);
+});
+
+test('500 QQ farm summaries resume at a denied page, preserve maturity times across slices, and publish only a complete roster', async t => {
+  const h = makeHarness(t, { platform: 'qq' });
+  const gids = Array.from({ length: 500 }, (_, index) => 83001 + index);
+  const seen = [];
+  const attempts = [];
+  let refused = false;
+  h.state.known = gids;
+  const firstAt = h.clock.now;
+  const releaseAt = firstAt + 60001;
+  h.state.summaryHandler = (method, input) => {
+    assert.equal(method, 'GetGameFriends');
+    const ids = input.gids.map(realUtils.toNum);
+    attempts.push(ids[0]);
+    if (!refused && ids[0] === gids[70]) {
+      refused = true;
+      throw Object.assign(governed('budget_method'), { governedRetryAt: releaseAt });
+    }
+    seen.push(...ids);
+    return { game_friends: ids.map(id => dueFriend(id, id === gids[0] ? 180 : 600)) };
+  };
+  await h.orchestrator.refreshFriendRipeSchedule({ force: true });
+  assert.deepEqual(attempts, [gids[0], gids[35], gids[70]]);
+  assert.equal(h.api.getRosterSnapshot(), null);
+  assert.equal(stateOf(h).gate.level, 0);
+  assert.equal(h.orchestrator.getNextFarmSummaryWakeAt(), releaseAt);
+  h.clock.now += 30000;
+  await h.orchestrator.refreshFriendRipeSchedule({ force: true });
+  assert.equal(attempts.length, 3);
+  while (h.orchestrator.getNextFarmSummaryWakeAt()) {
+    assert.ok(attempts.length < 17);
+    h.clock.now = h.orchestrator.getNextFarmSummaryWakeAt();
+    const before = attempts.length;
+    await h.orchestrator.refreshFriendRipeSchedule({ force: true });
+    assert.ok(attempts.length - before > 0 && attempts.length - before <= 3);
+  }
+  assert.equal(attempts[3], gids[70]);
+  assert.deepEqual(seen, gids);
+  assert.deepEqual(h.api.getRosterSnapshot().gids, gids);
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), firstAt + 180000);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), false);
+  assert.equal(stateOf(h).gate.lastCleanSuccessAt, h.clock.now);
+});
+
+test('an old roster cannot rearm a stopped generation or overwrite current clocks', (t) => {
+  const h = makeHarness(t);
+  const old = stateOf(h).lifecycleSeq;
+  h.orchestrator.stopFriendCheckLoop();
+  seed(h, [dueFriend(81002, 600)]);
+  const next = h.orchestrator.getNextStealDueAtMs();
+  assert.equal(next, h.clock.now + 600000);
+  h.orchestrator.applyStealScheduleFromFriends([dueFriend(81001, 5)], {
+    myGid: 80001, blacklist: new Set(), lifecycleSeq: old,
+  });
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), next);
+  assert.deepEqual(stateOf(h).actionCache.map(row => row.gid), [81002]);
+});
+
+test('partial roster removes newly blocked targets even if they are not in this page', (t) => {
+  const h = makeHarness(t);
+  seed(h, [dueFriend(81001, 500), dueFriend(81002, 800)]);
+  h.orchestrator.applyStealScheduleFromFriends([dueFriend(81003, 900)], {
+    myGid: 80001, blacklist: new Set([81001]), partial: true,
+  });
+  assert.deepEqual(stateOf(h).actionCache.map(row => row.gid), [81002, 81003]);
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), h.clock.now + 800000);
+});
+
+test('switching the friend session clears remaining clocks as well as actions', (t) => {
+  const h = makeHarness(t);
+  seed(h, [dueFriend(81001, 500)]);
+  h.orchestrator.stopFriendCheckLoop();
+  h.orchestrator.startFriendCheckLoop({ externalScheduler: true });
+  seed(h, [dueFriend(81002, 900)], true);
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), h.clock.now + 900000);
 });

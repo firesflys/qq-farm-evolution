@@ -68,9 +68,14 @@ function registerFixture(t, load) {
     getAccountIdFromRequest: req => req.accountId,
     canAccessAccount: (_req, id) => status.authorized && ['fixture-a', 'fixture-b'].includes(id),
     provider: {
-      getStatus: () => ({ connection: { connected: status.connected } }),
+      getStatus: id => ({ connection: { connected: status.connected }, ranchClaimedGiftDay: status.claimed,
+        ranchStateRevision: status.revisions?.[id] }),
       isAccountRunning: () => status.running,
       getGamePanelReadScope: id => resolveScope(id),
+      getRanchFriend: (...args) => {
+        reads.push(args);
+        return load(...args);
+      },
       getRanchState: (...args) => {
         reads.push(args);
         return load(...args);
@@ -104,14 +109,65 @@ function registerFixture(t, load) {
     cancelAction: fn => { cancelAction = fn; },
     advance: ms => { time += ms; },
     state: (accountId = 'fixture-a', query) => call('GET /api/ranch/state', { accountId, query }),
+    friend: (accountId, query) => call('GET /api/ranch/friend', { accountId, query }),
     operate: (accountId, quoteId) => call('POST /api/ranch/operate', { accountId, body: { quoteId } }),
     cancel: (accountId, quoteId) => call('POST /api/ranch/cancel', { accountId, body: { quoteId } }),
   };
 }
 
+test('automatic detail lookup carries the exact friend ID and checks the account through completion', async t => {
+  const pending = deferred(), started = deferred();
+  const gid = '9007199254740999';
+  const f = registerFixture(t, (_account, _gid, lookup) => {
+    if (!lookup) return success;
+    started.resolve();
+    return pending.promise;
+  });
+  assert.equal((await f.friend('fixture-a', { gid })).status, 200);
+  const result = f.friend('fixture-a', { gid, lookup: '1' });
+  await started.promise;
+  f.status.authorized = false;
+  pending.resolve(success);
+  assert.equal((await result).status, 403);
+  assert.deepEqual(f.reads, [['fixture-a', gid, false], ['fixture-a', gid, true]]);
+  assert.equal((await f.friend('fixture-a', { gid, lookup: '1' })).status, 403);
+  assert.equal(f.reads.length, 2);
+});
+
 function expectFailure(response, cached, failure = ordinaryFailure, status = 502) {
   assert.deepEqual(response, { status, body: { ...failure, upstreamCached: cached } });
 }
+
+test('daily gift cache crosses Beijing midnight without serving or recaching the old offer', async t => {
+  const cutoff = Date.parse('2026-12-05T00:00:00+08:00');
+  let clock = cutoff - 1;
+  t.mock.method(Date, 'now', () => clock);
+  const oldGift = { ok: true, data: { serverTime: clock, mallGift: { status: 'ready', reward: { count: '1' } } } };
+  const newGift = { ok: true, data: { serverTime: cutoff, mallGift: { status: 'ready', reward: { count: '5' } } } };
+  const oldFlight = deferred();
+  const gift = { view: 'mallGift' };
+  const f = registerFixture(t, (_id, view, shop) => view !== 'mallGift' ? success
+    : clock >= cutoff ? newGift : shop === '6' ? oldFlight.promise : oldGift);
+  assert.equal((await f.state()).status, 200);
+  assert.equal((await f.state('fixture-a', gift)).body.data.mallGift.reward.count, '1');
+  const late = f.state('fixture-a', { ...gift, shopId: '6' });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.reads.length, 3);
+    clock = cutoff;
+    const [newRead, joined] = await Promise.all([f.state('fixture-a', gift), f.state('fixture-a', gift)]);
+    assert.deepEqual(newRead.body, { ...newGift, upstreamCached: false });
+    assert.deepEqual(joined.body, { ...newGift, upstreamCached: true });
+  } finally {
+    oldFlight.resolve(oldGift);
+    await late;
+  }
+  assert.equal((await late).body.code, 'RANCH_STATE_CHANGED');
+  assert.deepEqual((await f.state('fixture-a', { ...gift, shopId: '6' })).body, { ...newGift, upstreamCached: false });
+  assert.equal((await f.state()).body.upstreamCached, true);
+  assert.equal(f.reads.length, 5);
+  assert.deepEqual(f.actions, []);
+});
 
 test('three ordinary failures share one read until the 60-second TTL permits recovery', async t => {
   let upstream = ordinaryFailure;
@@ -131,6 +187,24 @@ test('three ordinary failures share one read until the 60-second TTL permits rec
   assert.deepEqual(await f.state(), { status: 200, body: { ...success, upstreamCached: false } });
   assert.deepEqual(await f.state(), { status: 200, body: { ...success, upstreamCached: true } });
   assert.equal(f.reads.length, 2);
+});
+
+test('transient scene deferrals are never reused from the fragment cache', async t => {
+  // 农场到点收获/预算/场景占用都只在发送前本地拒绝，没有上游读——
+  // 面板 5s 重试若命中 60s 缓存会一直看到同一条错误，牧场页表现为不可用。
+  let upstream = { ok: false, code: 'RANCH_FARM_PRIORITY', error: '农场收获或好友抢收优先，请稍后重试',
+    failureStage: 'scene', failureKind: 'request', sceneRecoveryRequired: false };
+  const f = registerFixture(t, () => upstream);
+  expectFailure(await f.state(), false, upstream, 409);
+  expectFailure(await f.state(), false, upstream, 409);
+  assert.equal(f.reads.length, 2);
+  upstream = { ok: false, code: 'RANCH_BUDGET_BUSY', error: '本轮请求预算不足，已为农场与场景恢复保留额度', sceneRecoveryRequired: false };
+  expectFailure(await f.state(), false, upstream, 409);
+  assert.equal(f.reads.length, 3);
+  upstream = success;
+  assert.deepEqual(await f.state(), { status: 200, body: { ...success, upstreamCached: false } });
+  assert.deepEqual(await f.state(), { status: 200, body: { ...success, upstreamCached: true } });
+  assert.equal(f.reads.length, 4);
 });
 
 test('concurrent ordinary failures coalesce and later reads reuse the settled result', async t => {
@@ -339,4 +413,47 @@ test('cancel validates the account and confirmation and delegates only to its ru
   f.status.connected = true;
   assert.equal((await f.state(id)).body.upstreamCached, false);
   assert.equal((await f.state('fixture-b')).body.upstreamCached, true);
+});
+
+test('current owner claim immediately supersedes a ready cache without changing the cached snapshot', async t => {
+  const { ranchDay } = require('../src/services/ranch-model');
+  const offer = { ok: true, data: { serverTime: Date.now(), mallGift: { status: 'ready', reward: { count: '5' } } } };
+  const f = registerFixture(t, () => offer);
+  const read = () => f.state('fixture-a', { view: 'mallGift' });
+  assert.equal((await read()).body.data.mallGift.status, 'ready');
+  f.status.claimed = ranchDay(offer.data.serverTime);
+  assert.equal((await read()).body.data.mallGift.status, 'claimed');
+  f.status.claimed = ranchDay(offer.data.serverTime - 86400000);
+  assert.equal((await read()).body.data.mallGift.status, 'ready');
+  assert.equal(f.reads.length, 1);
+});
+
+test('automatic stocking retires stale lists and in-flight results for only the updated account', async t => {
+  const started = deferred();
+  const pending = deferred();
+  let delay = false;
+  const f = registerFixture(t, async (id) => {
+    if (delay) {
+      delay = false;
+      started.resolve();
+      return pending.promise;
+    }
+    return { ok: true, data: { count: f.status.revisions?.[id] ? 5 : 0 } };
+  });
+  const read = (id = 'fixture-a', view = 'animals') => f.state(id, { view });
+  assert.equal((await read()).body.data.count, 0);
+  assert.equal((await read('fixture-b')).body.data.count, 0);
+  assert.equal((await read()).body.upstreamCached, true);
+  delay = true;
+  const old = read('fixture-a', 'shop');
+  await started.promise;
+  f.status.revisions = { 'fixture-a': 12345 };
+  assert.equal((await read()).body.data.count, 5);
+  assert.equal((await read('fixture-a', 'shop')).body.data.count, 5);
+  pending.resolve({ ok: true, data: { count: 0 } });
+  assert.equal((await old).status, 409);
+  assert.equal((await read('fixture-a', 'shop')).body.data.count, 5);
+  assert.equal((await read()).body.upstreamCached, true);
+  assert.equal((await read('fixture-b')).body.upstreamCached, true);
+  assert.equal(f.reads.length, 5);
 });

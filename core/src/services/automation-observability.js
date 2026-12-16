@@ -12,7 +12,7 @@ const ACTIONS = {
   '领取任务': 'task', '领取活跃奖励': 'task', '图鉴奖励': 'task',
   ranch_automation_action: 'ranch', dog_skill_gift_claim: 'rewards',
   email_rewards: 'rewards', daily_share: 'rewards', month_card_gift: 'rewards',
-  mall_free_gifts: 'rewards', vip_daily_gift: 'rewards',
+  gold_bean_gift_open: 'rewards', mall_free_gifts: 'rewards', vip_daily_gift: 'rewards',
   '开启化肥礼包': 'fertilizer', '购买化肥': 'fertilizer',
   '施肥': 'fertilizer', '常规施肥': 'fertilizer', '多季节施肥': 'fertilizer',
   '解锁土地': 'land', '升级土地': 'land',
@@ -26,6 +26,7 @@ const MILK_ACTIONS = { createShop: '创建店铺', renameShop: '修改店名', h
   craft: '制作奶茶', claimWages: '领取工资', interact: '完成互动', exchange: '兑换商品',
   fundClaim: '领取基金奖励', shareDaily: '领取每日分享奖励', shareFirst: '领取首次分享奖励', shareMilestones: '领取快乐值奖励' };
 const ACTIVITY_ACTIONS = {
+  ...require('./pet-travel-events').labels,
   dog_feed: '守卫犬：投喂狗粮',
   solar_claim: '节日签到：领取奖励', solar_answer: '节日答题：答对并领取奖励', solar_season: '季度图鉴：领取奖励',
   qingmei_seed: '青梅活动：领取种子', qingmei_wine: '青梅活动：售出青梅酿',
@@ -33,19 +34,20 @@ const ACTIVITY_ACTIONS = {
 };
 const RANCH_FRIEND_ACTIONS = { stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
 // Call only after a positive action is confirmed, never for a query or replay.
-function logActivityAction(action, count) {
+function logActivityAction(action, count, receipt) {
   if (!Object.hasOwn(ACTIVITY_ACTIONS, action) || !(Number(count) > 0)) return false;
   require('../utils/utils').log('活动', ACTIVITY_ACTIONS[action], {
     module: 'activity', event: 'activity_confirmed', action, count: Number(count), result: 'ok',
+    ...(receipt && { actionReceipt: { id: receipt.id, at: receipt.at } }),
   });
   return true;
 }
 const queryTimes = new Map();
 const CONTROL_LABELS = {
-  dog_auto_feed: '守卫犬自动喂食', farm: '农场巡查', harvest: '自动收获', plant: '自动种植', task: '任务领奖', sell: '自动出售',
+  dog_auto_feed: '守卫犬自动喂食', dog_auto_supply: '狗粮礼包补购', farm: '农场巡查', harvest: '自动收获', plant: '自动种植', task: '任务领奖', sell: '自动出售',
   friend: '好友巡查', friend_steal: '好友偷菜', friend_help: '好友帮助', friend_bad: '好友捣乱',
   friend_golden_bug: '好友黄金虫', friend_help_exp_limit: '帮助经验限制', farm_push: '土地推送响应',
-  land_upgrade: '土地升级', golden_bug_clear: '清理黄金虫', fertilizer_gift: '化肥道具填充',
+  gold_bean_gift: '自动打开金豆豆藏品礼包', land_upgrade: '土地升级', golden_bug_clear: '清理黄金虫', fertilizer_gift: '化肥道具填充',
   fertilizer_buy_organic: '购买有机化肥', fertilizer_buy_normal: '购买普通化肥', fertilizer: '施肥策略',
   skip_own_weed_bug: '跳过自家除草除虫', fertilizer_multi_season: '多季补肥', fertilizer_land_types: '施肥土地类型',
   mystery_shop_auto_buy: '神秘商人购买', mystery_shop_allow_gold: '商城金币消费',
@@ -79,10 +81,12 @@ function actionFromLog(message, meta = {}) {
       : category === 'fertilizer' ? (['购买化肥', '开启化肥礼包'].includes(event) ? 'warehouse' : 'farm') : category;
   if (meta.module !== expectedModule) return null;
   if (event === 'ranch_automation_action') {
-    if (meta.result !== 'confirmed' || meta.replayed === true || !Number.isSafeInteger(meta.completed) || meta.completed <= 0) return null;
+    const verifiedSteal = meta.action === 'stealFriend' && ['partial', 'reconciled'].includes(meta.result)
+      && meta.receiptedShelves === meta.completed;
+    if ((!verifiedSteal && meta.result !== 'confirmed') || meta.replayed === true || !Number.isSafeInteger(meta.completed) || meta.completed <= 0) return null;
     if (Object.hasOwn(RANCH_FRIEND_ACTIONS, meta.action))
       return { category, message: `${RANCH_FRIEND_ACTIONS[meta.action]}已确认 · ${meta.completed} 项`, level: 'info' };
-    if (!['harvest', 'produce', 'clean', 'claimTasks', 'addGrass', 'buy', 'place'].includes(meta.action)) return null;
+    if (!['harvest', 'produce', 'clean', 'claimTasks', 'addGrass', 'buy', 'place', 'upgrade', 'completeUpgrade'].includes(meta.action)) return null;
     return { category, message: redactExternalText(String(message || '')).slice(0, 280), level: 'info' };
   }
   if (event === 'dog_skill_gift_claim' && (meta.source !== 'automatic' || !(meta.count > 0))) return null;
@@ -136,11 +140,21 @@ function observeAutomationLog(accountId, tag, message, isWarn, meta = {}, record
   if (['mall', 'shop'].includes(normalized.module)) normalized.module = 'warehouse';
   if (action) {
     normalized.logKind = 'action';
-    try { (record || require('./daily-events').recordAutomationEvent)(accountId, action.category, action.message, action.level); }
+    const receipt = meta.event === 'activity_confirmed' ? meta.actionReceipt : undefined;
+    delete normalized.actionReceipt;
+    try { (record || require('./daily-events').recordAutomationEvent)(accountId, action.category, action.message, action.level, receipt); }
     catch { /* Keep the original runtime log even when the event sink fails. */ }
   }
   const displayTag = ['mall', 'shop'].includes(meta.module) ? '仓库' : tag;
   return { tag: displayTag, meta: normalized };
+}
+
+// Rebuild the text from known actions. A retry must never emit another
+// runtime action log or accept message text from a journal file.
+function restoreActivityEvent(receipt) {
+  if (!Object.hasOwn(ACTIVITY_ACTIONS, receipt.action)) return false;
+  return require('./daily-events').recordAutomationEvent(process.env.FARM_ACCOUNT_ID || '',
+    'activity', ACTIVITY_ACTIONS[receipt.action], 'info', receipt);
 }
 
 function logAutomationQuery(category, message) {
@@ -158,4 +172,4 @@ function logAutomationQuery(category, message) {
   } catch { return false; }
 }
 
-module.exports = { logActivityAction, actionFromLog, observeAutomationLog, logAutomationQuery, snapshotAutomationConfig, logAutomationConfigChanges };
+module.exports = { logActivityAction, restoreActivityEvent, actionFromLog, observeAutomationLog, logAutomationQuery, snapshotAutomationConfig, logAutomationConfigChanges };

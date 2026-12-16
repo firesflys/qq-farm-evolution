@@ -11,6 +11,7 @@ exports.getFarmCode = getFarmCode;
 exports.getQRCode = getQRCode;
 exports.getWxSessionInfo = getWxSessionInfo;
 exports.isDefinitiveWxCredentialError = isDefinitiveWxCredentialError;
+exports.isWxScopeError = isWxScopeError;
 exports.shouldRefreshWxCredentialForCodeError = shouldRefreshWxCredentialForCodeError;
 exports.keepWxCredentialAlive = keepWxCredentialAlive;
 exports.peekPendingWxInfo = peekPendingWxInfo;
@@ -22,7 +23,7 @@ const service_1 = require("./wx-login/service");
  * 微信登录适配层（vxcode 风格接口）
  * 内部实现：纯 Node 进程内应用宝协议（wx-login service，MMTLS）
  */
-const { getAccounts, addOrUpdateAccount } = require('../models/store');
+const { getAccounts, addOrUpdateAccount, ensureAccountSessionMetadata } = require('../models/store');
 const logger = (0, logger_1.createModuleLogger)('wx-login-adapter');
 // 农场小游戏 appid（与 ACE 反作弊 tsdk MINI_PROGRAM_APP_ID 一致）
 const TARGET_APP_ID = 'wx5306c5978fdb76e4';
@@ -30,6 +31,7 @@ const WX_SESSION_TTL_MS = 300 * 1000;
 const wxLogin = new service_1.WxLoginService();
 // uuid -> { owner, session, openid, loginBuffer, createdAt }
 const wxSessions = new Map();
+let registrationsInFlight = 0;
 const farmCodeRequests = new Map();
 const credentialOperations = new Map();
 function asRecord(value) {
@@ -40,23 +42,24 @@ function asRecord(value) {
 function errorMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }
+// Error text may survive a worker boundary without its structured status.
+// Match a complete signed code, including in localized descriptions.
+const WX_SCOPE_CODE = /(?:^|[^\w.+-])40188(?!\w|\.\d)/;
+const WX_TOKEN_CODE = /(?:^|[^\w.+-])(?:40030|42007)(?!\w|\.\d)/;
+function isWxScopeError(message) {
+    return WX_SCOPE_CODE.test(message) || /invalid scope|授权范围/i.test(message);
+}
 function isDefinitiveWxCredentialError(raw) {
     const message = String(raw || '').toLowerCase();
-    if (/\b40188\b/.test(message))
+    if (WX_SCOPE_CODE.test(message) || WX_TOKEN_CODE.test(message))
         return true;
     // 上游会把 40188 翻译成“微信授权范围已失效”，此时文本中不一定
     // 保留 token/refresh 关键词，仍应按不可恢复的 OAuth 授权失效处理。
     if (message.includes('授权范围') && (message.includes('失效') || message.includes('无效') || message.includes('重新扫码')))
         return true;
-    // code=-101：微信侧显式拒绝凭据兑换（2026-09-27 实证：账号 A 被其他
-    // 终端顶号后，refresh 全部返回 -101，连续 2h15m/10+ 次无一恢复——顶号会使
-    // 本会话凭据血缘失效，只能重新扫码）。只认精确码值：-1 等结构异常码仍是
-    // 非 definitive（见 wx-credential-lifetime.test）。
-    if (/code=-101\b/.test(message) && message.includes('credential response rejected'))
+    if (/\bcode=-101(?!\w|\.\d)/.test(message) && message.includes('credential response rejected'))
         return true;
-    if (message.includes('40030') || message.includes('42007'))
-        return true;
-    if (/refresh[ _-]?token/.test(message) && (message.includes('-109') || message.includes('empty token')))
+    if (/refresh[ _-]?token/.test(message) && (/(?:^|[^\w.+-])-109(?!\w|\.\d)/.test(message) || message.includes('empty token')))
         return true;
     return /(?:invalid|expired)\s+(?:refresh[ _-]*)?(?:token|credential)\b/.test(message)
         || /(?:refresh[ _-]*)?(?:token|credential)\s+(?:is\s+)?(?:expired|invalid)\b/.test(message)
@@ -81,11 +84,8 @@ function persistCredentialFields(accountId, updates) {
 function shouldRefreshWxCredentialForCodeError(raw) {
     const message = String(raw || '').toLowerCase();
     return message.includes('manualauth rejected')
-        || message.includes('invalid scope')
-        || message.includes('授权范围')
-        || message.includes('40188')
-        || message.includes('40030')
-        || message.includes('42007')
+        || isWxScopeError(message)
+        || WX_TOKEN_CODE.test(message)
         || message.includes('credential expired')
         || message.includes('凭证已失效');
 }
@@ -125,11 +125,17 @@ function findAccountByWxid(openid, accountId = '') {
     }
     return accounts.find(account => account && String(account.wxid || '') === String(openid)) || null;
 }
+function retireQrSession(id, entry) {
+    if (wxSessions.get(id) !== entry) return;
+    wxSessions.delete(id);
+    clearTimeout(entry.expiry);
+    wxLogin.destroy?.(entry.session);
+}
 function cleanupExpiredSessions() {
     const now = Date.now();
     for (const [uuid, entry] of wxSessions) {
-        if (now - entry.createdAt > WX_SESSION_TTL_MS)
-            wxSessions.delete(uuid);
+        if (now - entry.createdAt >= WX_SESSION_TTL_MS)
+            retireQrSession(uuid, entry);
     }
 }
 async function withAccountCredentialLock(openid, accountId, operation) {
@@ -229,7 +235,7 @@ function consumePendingWxInfo(sessionId, openid, owner) {
     const entry = wxSessions.get(id);
     if (!entry || entry.openid !== targetOpenid || String(entry.owner || '') !== String(owner || ''))
         return false;
-    wxSessions.delete(id);
+    retireQrSession(id, entry);
     return true;
 }
 /**
@@ -258,7 +264,7 @@ function cancelWxSession(sessionId, owner) {
     const entry = wxSessions.get(uuid);
     if (!uuid || !targetOwner || !entry || String(entry.owner || '') !== targetOwner)
         return false;
-    wxSessions.delete(uuid);
+    retireQrSession(uuid, entry);
     return true;
 }
 // MMTLS 握手失败错误 → 可读指引（区分凭证失效与网络波动）
@@ -267,7 +273,7 @@ function humanizeWxCodeError(raw) {
     if (s.includes('ManualAuth rejected')) {
         return '微信登录凭证已失效，请在面板重新扫码登录';
     }
-    if (s.includes('40188') && s.toLowerCase().includes('invalid scope')) {
+    if (WX_SCOPE_CODE.test(s) && s.toLowerCase().includes('invalid scope')) {
         return '微信授权范围已失效，需要重新扫码授权';
     }
     if (s.includes('socket read timeout') || s.includes('Unable to establish') || s.includes('invalid HTTP response')) {
@@ -283,15 +289,22 @@ async function getQRCode(owner) {
     if (!owner)
         return { Success: false, Message: '缺少登录用户信息' };
     cleanupExpiredSessions();
+    if (wxSessions.size + registrationsInFlight >= 512)
+        return { Success: false, Message: '扫码会话繁忙，请稍后再试' };
+    registrationsInFlight++;
     try {
         const { session, qr } = await wxLogin.createQrSession();
         const uuid = node_crypto_1.default.randomBytes(16).toString('hex');
         const createdAt = Date.now();
-        wxSessions.set(uuid, { owner: String(owner || ''), session, createdAt });
+        const entry = { owner: String(owner || ''), session, createdAt };
+        entry.expiry = setTimeout(() => retireQrSession(uuid, entry), WX_SESSION_TTL_MS);
+        entry.expiry.unref?.();
+        wxSessions.set(uuid, entry);
         return {
             Success: true,
             Data: {
                 Uuid: uuid,
+                CanCancel: true,
                 QrBase64: qr.toString('base64'),
                 // 本地扫码会话起止（WX_SESSION_TTL_MS），不是微信侧二维码寿命。
                 CreatedAt: createdAt,
@@ -301,6 +314,8 @@ async function getQRCode(owner) {
     }
     catch (error) {
         return { Success: false, Message: `获取二维码失败: ${errorMessage(error)}` };
+    } finally {
+        registrationsInFlight--;
     }
 }
 /**
@@ -313,12 +328,22 @@ async function checkQR(uuid, owner) {
     if (!entry || String(entry.owner || '') !== String(owner || '')) {
         return { Success: false, Message: '二维码已过期，请重新获取' };
     }
-    if (Date.now() - entry.createdAt > WX_SESSION_TTL_MS) {
-        wxSessions.delete(sessionId);
+    if (Date.now() - entry.createdAt >= WX_SESSION_TTL_MS) {
+        retireQrSession(sessionId, entry);
         return { Success: false, Message: '二维码已过期，请重新获取' };
     }
+    if (!entry.checkPromise) {
+        entry.checkPromise = checkSession(sessionId, entry).finally(() => {
+            entry.checkPromise = null;
+        });
+    }
+    return entry.checkPromise;
+}
+async function checkSession(sessionId, entry) {
+    const expired = () => wxSessions.get(sessionId) !== entry || Date.now() - entry.createdAt >= WX_SESSION_TTL_MS;
     try {
-        const status = await wxLogin.poll(entry.session);
+        const status = entry.confirmed ? 'authorized' : await wxLogin.poll(entry.session);
+        if (expired()) return { Success: false, Message: '二维码已过期，请重新获取' };
         switch (status) {
             case 'waiting':
                 // 等待扫码
@@ -332,6 +357,10 @@ async function checkQR(uuid, owner) {
                     if (!entry.confirmPromise) {
                         entry.confirmPromise = (async () => {
                             const { openid } = await wxLogin.confirm(entry.session);
+                            if (expired()) {
+                                wxLogin.destroy?.(entry.session);
+                                throw new Error('二维码已过期，请重新获取');
+                            }
                             entry.openid = openid;
                             entry.loginBuffer = entry.session.loginBuffer;
                             entry.refreshtoken = entry.session.refreshtoken || '';
@@ -353,6 +382,7 @@ async function checkQR(uuid, owner) {
                     }
                     try {
                         await entry.confirmPromise;
+                        if (expired()) return { Success: false, Message: '二维码已过期，请重新获取' };
                         entry.confirmed = true;
                     }
                     catch (error) {
@@ -371,16 +401,28 @@ async function checkQR(uuid, owner) {
                 };
             }
             case 'cancelled':
+                retireQrSession(sessionId, entry);
                 return { Success: false, Message: '用户取消扫码' };
             case 'expired':
-                wxSessions.delete(sessionId);
+                retireQrSession(sessionId, entry);
                 return { Success: false, Message: '二维码已过期，请重新获取' };
             default:
                 return { Success: false, Message: `未知状态: ${status}` };
         }
     }
     catch (error) {
-        return { Success: false, Message: `检查登录状态失败: ${errorMessage(error)}` };
+        if (error?.wxStage === 'oauth_callback') {
+            logger.warn('微信授权兑换未完成', {
+                stage: 'oauth_callback',
+                status: Number.isInteger(error.wxCode) ? error.wxCode : null,
+                upstreamCode: Number.isInteger(error.upstreamCode) ? error.upstreamCode : null,
+            });
+            retireQrSession(sessionId, entry);
+        } else if (error?.wxStage === 'qr_registration') {
+            retireQrSession(sessionId, entry);
+        }
+        return { Success: false, definitive: ['oauth_callback', 'qr_registration'].includes(error?.wxStage),
+            Message: `检查登录状态失败: ${errorMessage(error)}` };
     }
 }
 /**
@@ -396,7 +438,10 @@ async function issueFarmCode(openid, options = {}) {
     // 原生请求与凭据落盘全部停止——旧意图不得用新授权换码，也不得把旧
     // 轮换结果写回覆盖新扫码的凭据。所有返回点前都复查。
     const guard = typeof options.guard === 'function' ? options.guard : null;
-    const supersededByGuard = () => !guard || guard();
+    let sessionEntry;
+    const sessionCurrent = () => !sessionEntry || (wxSessions.get(options.sessionId) === sessionEntry
+        && Date.now() - sessionEntry.createdAt < WX_SESSION_TTL_MS);
+    const supersededByGuard = () => sessionCurrent() && (!guard || guard());
     try {
         // 扫码链路必须显式指定当前用户拥有的会话；后台刷新只使用目标账号的持久化凭证。
         let loginBuffer = '';
@@ -407,10 +452,10 @@ async function issueFarmCode(openid, options = {}) {
         const matchedSession = options.sessionId
             ? findOwnedWxSession(options.sessionId, openid, options.owner)
             : null;
-        if (options.sessionId && !matchedSession) {
+        if (options.sessionId && !matchedSession?.entry.confirmed) {
             return { Success: false, Message: '扫码会话无效或已过期，请重新扫码' };
         }
-        const sessionEntry = matchedSession && matchedSession.entry;
+        sessionEntry = matchedSession?.entry;
         if (sessionEntry) {
             if (sessionEntry.loginBuffer)
                 loginBuffer = String(sessionEntry.loginBuffer);
@@ -454,8 +499,8 @@ async function issueFarmCode(openid, options = {}) {
                     const refreshed = await wxLogin.refreshLoginBuffer({ openid: String(openid), refreshtoken, accesstoken, cookies: new Map() }, {
                         shouldContinue: supersededByGuard,
                         onCredentialsRefreshed: async (checkpoint) => {
-                            const credentialCurrent = typeof options.credentialGuard === 'function'
-                                ? options.credentialGuard() : supersededByGuard();
+                            const credentialCurrent = sessionCurrent() && (typeof options.credentialGuard === 'function'
+                                ? options.credentialGuard() : supersededByGuard());
                             if (!credentialCurrent) throw new Error('请求已被更新的扫码取代');
                             if (account) persistCredentialFields(account.id, {
                                 refreshtoken: checkpoint.refreshtoken, accesstoken: checkpoint.accesstoken,
@@ -468,8 +513,8 @@ async function issueFarmCode(openid, options = {}) {
                     refreshtoken = refreshed.refreshtoken;
                     accesstoken = refreshed.accesstoken || accesstoken;
                     credentialMetadata = buildCredentialMetadata(refreshed, account || sessionEntry || {}, true);
-                    const credentialCurrent = typeof options.credentialGuard === 'function'
-                        ? options.credentialGuard() : supersededByGuard();
+                    const credentialCurrent = sessionCurrent() && (typeof options.credentialGuard === 'function'
+                        ? options.credentialGuard() : supersededByGuard());
                     if (!credentialCurrent) {
                         return { Success: false, superseded: true, Message: '请求已被更新的扫码取代' };
                     }
@@ -568,8 +613,11 @@ async function getFarmCode(openid, options = {}) {
         return { Success: false, Message: '缺少 openid' };
     // intentKey 区分同一账号的不同换码意图（自动保活 vs 手动扫码完成/重试）：
     // 不共享在途 Promise，避免旧授权的在途请求把结果冒充给新授权的调用方。
-    const intentKey = options.intentKey ? `:${String(options.intentKey)}` : '';
-    const requestKey = `${targetOpenid}:${options.sessionId || `account:${options.accountId || ''}${intentKey}`}`;
+    const { sessionId = '', accountId = '', owner = '', intentKey = '' } = options;
+    if (sessionId && !findOwnedWxSession(sessionId, targetOpenid, owner)?.entry.confirmed) {
+        return { Success: false, definitive: true, Message: '扫码会话无效或已过期，请重新扫码' };
+    }
+    const requestKey = JSON.stringify([targetOpenid, sessionId, accountId, owner, intentKey]);
     const inFlight = farmCodeRequests.get(requestKey);
     if (inFlight)
         return inFlight;
@@ -623,13 +671,33 @@ async function getAccountAvatar(openid) {
  * 微信凭证主动保活：用账号 refreshtoken 刷新 loginBuffer + token。
  * 调度层按服务端 expires_in 只在即将过期时调用；这里只负责一次原子滚动与持久化。
  */
-async function keepWxCredentialAlive(acc) {
-    const account = asRecord(acc);
+async function keepWxCredentialAlive(acc, { shouldStart } = {}) {
+    let account = asRecord(acc);
     if (!account.wxid || !account.refreshtoken || !account.loginBuffer) {
         return { Success: false, Message: '缺少微信凭证（refreshtoken/loginBuffer），请重新扫码登录', definitive: true };
     }
     return withAccountCredentialLock(account.wxid, account.id, async () => {
-        const latestAccount = findAccountByWxid(account.wxid, account.id) || account;
+        const cancelled = { Success: false, superseded: true, Message: '微信账号绑定已变更或任务已取消' };
+        const currentAccount = () => {
+            const current = findAccountByWxid(account.wxid, account.id);
+            return current?.platform === 'wx' && account.platform === 'wx'
+                && current.username === account.username
+                && current.credentialGeneration === account.credentialGeneration ? current : null;
+        };
+        const isActive = () => {
+            const current = currentAccount();
+            return !!current && current.autoLogin !== false && shouldStart?.() !== false;
+        };
+        let latestAccount = currentAccount();
+        if (!isActive()) return cancelled;
+        if (!latestAccount.loginBuffer || !latestAccount.refreshtoken) return cancelled;
+        if (!latestAccount.credentialGeneration && typeof ensureAccountSessionMetadata === 'function') {
+            const initialized = ensureAccountSessionMetadata(latestAccount.id);
+            if (!initialized) return cancelled;
+            account = initialized;
+            latestAccount = initialized;
+        }
+
         try {
             const refreshed = await wxLogin.refreshLoginBuffer({
                 openid: String(latestAccount.wxid),
@@ -637,16 +705,17 @@ async function keepWxCredentialAlive(acc) {
                 accesstoken: String(latestAccount.accesstoken || ''),
                 cookies: new Map(),
             }, {
+                shouldContinue: isActive,
                 onCredentialsRefreshed: async (checkpoint) => {
-                    const current = findAccountByWxid(account.wxid, account.id);
-                    if (!current || String(current.username || '') !== String(latestAccount.username || ''))
-                        throw new Error('微信账号绑定已变更');
+                    // A completed rotation remains usable only for the same authorization.
+                    if (!currentAccount()) throw new Error(cancelled.Message);
                     persistCredentialFields(account.id, {
                         refreshtoken: checkpoint.refreshtoken, accesstoken: checkpoint.accesstoken,
                         ...buildCredentialMetadata(checkpoint, latestAccount, false),
                     });
                 },
             });
+            if (!isActive()) return cancelled;
             if (typeof addOrUpdateAccount === 'function') {
                 addOrUpdateAccount({
                     id: account.id,
@@ -668,6 +737,7 @@ async function keepWxCredentialAlive(acc) {
             };
         }
         catch (error) {
+            if (!currentAccount()) return cancelled;
             const rotatedError = asRotatedCredentialError(error);
             if ((rotatedError.refreshtoken || rotatedError.accesstoken) && typeof addOrUpdateAccount === 'function') {
                 addOrUpdateAccount({
@@ -677,6 +747,7 @@ async function keepWxCredentialAlive(acc) {
                     ...buildCredentialMetadata(rotatedError, latestAccount, false),
                 });
             }
+            if (!isActive()) return cancelled;
             const message = humanizeWxCodeError(rotatedError.message);
             logger.warn('keepWxCredentialAlive failed', credentialFailureDiagnostic(rotatedError));
             return {
